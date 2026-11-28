@@ -114,6 +114,9 @@ renderer.configure(WgpuAcceleratedConfiguration {
   BGRA, 8 bit sRGB, rows from the top, no padding.
 - Frames are read back one call late. The first call, and the first call after
   a size change, gives zeros.
+- `last_frame_timings()` (Rust only) tells how long the last `render` spent
+  preparing the frame, waiting for the GPU to finish the previous one, copying
+  it out and submitting the new one. All zero on wasm32.
 
 ### Voxel colors
 

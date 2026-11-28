@@ -1,4 +1,5 @@
 use std::ops::Range;
+use std::time::Duration;
 
 use crate::wgpu_utils::*;
 use crate::{Renderer, camera, geometry, grid, mesh, vertex_arena::VertexArena};
@@ -7,6 +8,47 @@ pub const DEFAULT_BACKGROUND_COLOR: [f32; 3] = [0.0; 3];
 pub const DEFAULT_COLOR_DEPTH_RANGE: f32 = 50.0;
 pub const DEFAULT_HEIGHT_KNEE: f32 = 0.5;
 pub const DEFAULT_HEIGHT_GAIN: f32 = 0.35;
+
+/// Time the phases of the last `render` call took. Not measured on wasm32,
+/// which has no clock: every phase is zero there.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct FrameTimings {
+    /// Flushing changes, culling the voxel geometry and uploading the camera
+    pub prepare: Duration,
+    /// Waiting for the GPU to finish the previous frame and map it
+    pub wait: Duration,
+    /// Copying the previous frame into the output
+    pub copy: Duration,
+    /// Recording and submitting this frame
+    pub submit: Duration,
+}
+
+/// Measures consecutive phases, each `lap` is the time since the previous.
+struct Laps {
+    #[cfg(not(target_arch = "wasm32"))]
+    last: std::time::Instant,
+}
+
+impl Laps {
+    fn start() -> Self {
+        Self {
+            #[cfg(not(target_arch = "wasm32"))]
+            last: std::time::Instant::now(),
+        }
+    }
+
+    fn lap(&mut self) -> Duration {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let now = std::time::Instant::now();
+            let elapsed = now - self.last;
+            self.last = now;
+            elapsed
+        }
+        #[cfg(target_arch = "wasm32")]
+        Duration::ZERO
+    }
+}
 
 /// Format of the frames `render` returns: BGRA, 8 bit sRGB.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -549,6 +591,7 @@ pub struct WgpuAccelerated {
     frustum_culling: bool,
     drawn_chunks: u32,
     environment_visible: bool,
+    frame_timings: FrameTimings,
 }
 
 impl WgpuAccelerated {
@@ -562,6 +605,13 @@ impl WgpuAccelerated {
 
     pub fn drawn_chunks(&self) -> (u32, u32) {
         (self.drawn_chunks, self.vertex_arena.draw_count())
+    }
+
+    /// How long the phases of the last `render` call took. The frame it
+    /// returned was drawn by the GPU during `wait`, so `wait` is roughly the
+    /// GPU time of the previous frame that the CPU did not overlap.
+    pub fn last_frame_timings(&self) -> FrameTimings {
+        self.frame_timings
     }
 
     /// Whether `grid_id` was returned by `create_grid` and not removed since.
@@ -885,6 +935,7 @@ impl WgpuAccelerated {
             frustum_culling: true,
             drawn_chunks: 0,
             environment_visible: true,
+            frame_timings: FrameTimings::default(),
         })
     }
 
@@ -1098,6 +1149,8 @@ impl WgpuAccelerated {
     /// previous frame to be read back is awaited instead. The web has to
     /// render this way, blocking there never lets the read back finish.
     pub async fn render_async(&mut self, camera_state: &camera::CameraState, output: &mut [u8]) {
+        let mut laps = Laps::start();
+        let mut timings = FrameTimings::default();
         let config = self
             .active_configuration
             .expect("Renderer is not configured.");
@@ -1118,6 +1171,7 @@ impl WgpuAccelerated {
             self.rebuild_targets();
         }
         self.prepare_frame(camera_state);
+        timings.prepare = laps.lap();
 
         let targets = self.render_targets.as_ref().unwrap();
         if self.frame_index > 0 {
@@ -1139,6 +1193,7 @@ impl WgpuAccelerated {
                 .await
                 .expect("the GPU dropped the mapping callback")
                 .expect("mapping the frame buffer failed");
+            timings.wait = laps.lap();
 
             {
                 let padded_data = buffer_slice.get_mapped_range().unwrap();
@@ -1155,6 +1210,7 @@ impl WgpuAccelerated {
         } else {
             output.fill(0);
         }
+        timings.copy = laps.lap();
         let mut encoder =
             self.state
                 .device
@@ -1196,6 +1252,8 @@ impl WgpuAccelerated {
                 &targets.output_buffers[write_index],
             )));
         self.frame_index += 1;
+        timings.submit = laps.lap();
+        self.frame_timings = timings;
     }
 }
 
