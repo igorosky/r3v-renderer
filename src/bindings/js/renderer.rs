@@ -2,7 +2,7 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use js_sys::{Array, Promise, Uint8Array, Uint8ClampedArray};
+use js_sys::{Array, Float32Array, Promise, Uint8Array, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
@@ -10,11 +10,12 @@ use crate::{
     bindings::checked::CheckedRenderer,
     camera::CameraState,
     grid::GridDescription,
+    lines::{LineDescription, MAX_LINE_POINTS},
     renderer::{DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring},
 };
 
 use super::{
-    Result, U32_MAX, What, error, f32_property, flag_property, index, integer_property,
+    Result, U32_MAX, What, describe, error, f32_property, flag_property, index, integer_property,
     mesh::JsMesh, number, numbers, object, property, range_error, string,
     tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
 };
@@ -69,6 +70,71 @@ fn grid_description(value: &JsValue, what: What) -> Result<GridDescription> {
         } else {
             twist(&pose, &|| format!("{}.pose", what()))?
         },
+    })
+}
+
+/// The 3 component vectors of `value`: a `Float32Array` of `3 * n` numbers
+/// (the fast path, copied in one go) or an array of `n` arrays of 3 numbers.
+/// More than `max` vectors are refused before any is read.
+fn vectors(value: &JsValue, max: usize, what: What) -> Result<Vec<[f32; 3]>> {
+    if let Some(flat) = value.dyn_ref::<Float32Array>() {
+        let len = flat.length() as usize;
+        if !len.is_multiple_of(3) {
+            return Err(range_error(format!(
+                "{} holds {len} numbers, 3 per entry are needed",
+                what()
+            )));
+        }
+        if len / 3 > max {
+            return Err(range_error(format!(
+                "{} has {} entries, at most {max} fit",
+                what(),
+                len / 3
+            )));
+        }
+        let mut vectors = vec![[0.0; 3]; len / 3];
+        flat.copy_to(bytemuck::cast_slice_mut(&mut vectors));
+        return Ok(vectors);
+    }
+    let Some(entries) = value.dyn_ref::<Array>() else {
+        return Err(type_error(format!(
+            "{} must be a Float32Array or an array of 3 numbers each (got {})",
+            what(),
+            describe(value)
+        )));
+    };
+    if entries.length() as usize > max {
+        return Err(range_error(format!(
+            "{} has {} entries, at most {max} fit",
+            what(),
+            entries.length()
+        )));
+    }
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, entry)| vector(&entry, &|| format!("{}[{k}]", what())))
+        .collect()
+}
+
+/// A `LineDescription`: every field is required. Whether the values are
+/// valid is for `LineDescription::validate`.
+fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
+    let points = property(value, "points", what)?;
+    let colors = property(value, "colors", what)?;
+    let depth_test = property(value, "depth_test", what)?;
+    Ok(LineDescription {
+        points: vectors(&points, MAX_LINE_POINTS, &|| format!("{}.points", what()))?,
+        // At most one color per point
+        colors: vectors(&colors, MAX_LINE_POINTS, &|| format!("{}.colors", what()))?,
+        width_px: f32_property(value, "width_px", what)?,
+        depth_test: depth_test.as_bool().ok_or_else(|| {
+            type_error(format!(
+                "{}.depth_test is not a boolean (got {})",
+                what(),
+                describe(&depth_test)
+            ))
+        })?,
     })
 }
 
@@ -541,6 +607,49 @@ impl JsWgpuRenderer {
     ) -> Result<()> {
         let grid_id = index(&grid_id, &|| "grid_id".to_owned())?;
         self.with(|renderer| Ok(renderer.remove_grid(grid_id)?))
+    }
+
+    /// `Renderer::create_line_strip`: adds a polyline of `points` (a flat
+    /// `Float32Array` of `3 * n` coordinates, which is the fast path, or `n`
+    /// arrays of 3 numbers, in the world, Y up) with `colors` (sRGB between 0
+    /// and 1: one color for the whole strip or one per point, in either
+    /// form), `width_px` wide on the screen (1 to 32) and hidden by what is
+    /// in front of it when `depth_test` is true. Returns its id; ids count up
+    /// from 0 and are not reused. Fewer than 2 points draw nothing.
+    /// `RangeError` (and nothing is changed) for a coordinate that is not
+    /// finite, a number of colors that is neither 1 nor the number of points,
+    /// a color component outside 0..1, a width outside 1..32 or more than
+    /// 2**20 points; `TypeError` for fields of the wrong type or missing.
+    pub fn create_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "LineDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let description = line_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_line_strip(description)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_line_strip`: replaces the description of a strip,
+    /// checked as by `create_line_strip`. `RangeError` for an id that is not
+    /// a strip (any more) too.
+    pub fn update_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "LineDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let description = line_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_line_strip(id, description)?))
+    }
+
+    /// `Renderer::remove_line_strip`. `RangeError` for an id that is not a
+    /// strip (any more).
+    pub fn remove_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_line_strip(id)?))
     }
 
     /// `Renderer::set_frame_transform`: sets the world pose of the frame

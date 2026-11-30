@@ -71,6 +71,21 @@ export interface GridDescription {
     pose?: TwistLike;
 }
 
+/** A polyline drawn as a strip of quads `width_px` wide on the screen (1 to
+ * 32), at any distance. `points` are world coordinates, Y up: a flat
+ * `Float32Array` of `3 * n` numbers (the fast path for long paths) or `n`
+ * arrays of 3 numbers; fewer than 2 draw nothing, at most 2**20, every
+ * coordinate finite. `colors` are sRGB, components between 0 and 1, in the same
+ * form: 1 color for the whole strip or 1 per point, which is interpolated
+ * between the points in linear space. `depth_test` true lets voxels and meshes
+ * in front hide the strip, false draws it over them. Every field is required. */
+export interface LineDescription {
+    points: Float32Array | Vec3[];
+    colors: Float32Array | Vec3[];
+    width_px: number;
+    depth_test: boolean;
+}
+
 export interface TerrainColoring {
     height_coloring_enabled?: boolean;
     relative_to_robot?: boolean;

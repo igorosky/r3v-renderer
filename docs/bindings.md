@@ -106,6 +106,17 @@ Differences from the other languages:
   and `set_geometry_layer_color(layer, [r, g, b] | null)`. A layer is an
   integer from 0 to 63, anything else is a `RangeError` (a `TypeError` for a
   non number), and so is a color component outside 0..1.
+- Line strips (see the [guide](guide.md#lines)) are JavaScript and Rust only so
+  far: `create_line_strip(description)` returns an id,
+  `update_line_strip(id, description)` and `remove_line_strip(id)`. The
+  description is `{ points, colors, width_px, depth_test }`, every field
+  required. `points` and `colors` are a flat `Float32Array` (the fast path for
+  long paths) or an array of `[x, y, z]` arrays. A non finite coordinate, a
+  number of colors that is neither 1 nor the number of points, a color
+  component outside 0..1, a width outside 1 to 32, more than 2^20 points, a
+  `Float32Array` that is not a multiple of 3 long and an unknown or removed id
+  are a `RangeError` (nothing is changed), a field of the wrong type a
+  `TypeError`.
 - Inputs are read by property name, so plain objects work
   (`{ x, y, z, i }` for a block). Vectors are arrays of numbers.
 - Data that only comes out (triangle chunks, URDF descriptions, robot

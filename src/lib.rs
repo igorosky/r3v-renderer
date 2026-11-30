@@ -93,6 +93,7 @@
 pub mod camera;
 pub mod geometry;
 pub mod grid;
+pub mod lines;
 pub mod mesh;
 pub mod obj;
 pub mod renderer;
@@ -205,6 +206,11 @@ pub trait Renderer {
     /// What a grid looks like and where it is
     type GridDescription;
 
+    /// Identifies a line strip
+    type LineId;
+    /// A line strip to draw
+    type LineDescription;
+
     /// Where the scene is seen from, see [`Camera::get_state`]
     type CameraState;
 
@@ -261,6 +267,17 @@ pub trait Renderer {
     fn update_grid(&mut self, grid_id: Self::GridId, description: Self::GridDescription);
     /// Removes a grid.
     fn remove_grid(&mut self, grid_id: Self::GridId);
+    /// Adds a line strip, a polyline with a color per point and a width in
+    /// pixels, drawn after the voxels, the meshes and the grids. Ids count up
+    /// from 0 and are never reused. Panics for a description that
+    /// `LineDescription::validate` refuses. Fewer than 2 points draw nothing.
+    fn create_line_strip(&mut self, description: Self::LineDescription) -> Self::LineId;
+    /// Replaces the description of a strip made by `create_line_strip`.
+    /// Panics for an id that was removed or never made, and for a
+    /// description that `LineDescription::validate` refuses.
+    fn update_line_strip(&mut self, id: Self::LineId, description: Self::LineDescription);
+    /// Removes a strip. Panics for an id that was removed or never made.
+    fn remove_line_strip(&mut self, id: Self::LineId);
     /// Sets the pose in the world of a named frame, such as a robot link,
     /// for the grids placed relative to it.
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform);

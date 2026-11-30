@@ -48,6 +48,8 @@ flowchart LR
 - **Robots and meshes.** URDF robots posed from joint values, STL and OBJ
   meshes, box, cylinder, sphere and capsule primitives, colors and textures.
 - **Grids.** Line grids in the world or attached to a robot link.
+- **Line strips.** Paths and outlines as polylines with a color per point and a
+  width in pixels, depth tested or drawn over everything.
 - **Runs anywhere wgpu does.** Vulkan, Metal, DX12 or WebGPU, and on the CPU
   with the lavapipe software driver.
 - **Bindings** for C, C++, Python and JavaScript (WebAssembly + WebGPU).
@@ -245,7 +247,7 @@ and grids. See [docs/demo.md](docs/demo.md) for every control.
 | Document | What is inside |
 |---|---|
 | [docs.rs/r3v-renderer](https://docs.rs/r3v-renderer) | Rust API reference |
-| [docs/guide.md](docs/guide.md) | How the pieces work: voxel input, tesselator, renderer settings, meshes, robots, grids, camera |
+| [docs/guide.md](docs/guide.md) | How the pieces work: voxel input, tesselator, renderer settings, layers, meshes, robots, grids, lines, camera |
 | [docs/bindings.md](docs/bindings.md) | C, C++, Python and JavaScript details |
 | [docs/demo.md](docs/demo.md) | The demo window and its controls |
 

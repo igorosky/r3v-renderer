@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(feature = "js")]
-use crate::renderer::MAX_GEOMETRY_LAYERS;
+use crate::{lines::LineDescription, renderer::MAX_GEOMETRY_LAYERS};
 
 /// Bytes per pixel of a rendered frame.
 const PIXEL_SIZE: usize = 4;
@@ -508,6 +508,42 @@ impl CheckedRenderer {
     pub(crate) fn remove_grid(&mut self, grid_id: u64) -> Result<()> {
         self.check_grid_id(grid_id)?;
         self.renderer.remove_grid(grid_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_line_strip(&mut self, description: LineDescription) -> Result<u64> {
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(self.renderer.create_line_strip(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_line_id(&self, line_id: u64) -> Result<()> {
+        if self.renderer.has_line_strip(line_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "line strip {line_id} does not exist or was removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_line_strip(
+        &mut self,
+        line_id: u64,
+        description: LineDescription,
+    ) -> Result<()> {
+        self.check_line_id(line_id)?;
+        description.validate().map_err(Error::invalid_argument)?;
+        self.renderer.update_line_strip(line_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_line_strip(&mut self, line_id: u64) -> Result<()> {
+        self.check_line_id(line_id)?;
+        self.renderer.remove_line_strip(line_id);
         Ok(())
     }
 

@@ -10,6 +10,7 @@
 - [Meshes](#meshes)
 - [Robots](#robots)
 - [Grids](#grids)
+- [Lines](#lines)
 - [Camera](#camera)
 
 ## The building blocks
@@ -34,7 +35,7 @@ A frame is made like this:
    (`set_asset_transform`).
 4. `render(camera_state, buffer)` draws the frame.
 
-Geometry, meshes and settings can change any number of times between frames,
+Geometry, meshes, lines and settings can change any number of times between frames,
 or without frames at all: every call hands its GPU writes over at once
 instead of holding them for the next frame.
 
@@ -241,6 +242,48 @@ renderer.set_frame_transform("base_link", base_link_pose); // keep it up to date
 `GridDescription::default()` is a 10 x 10 m gray ground plane in the world.
 A grid attached to a frame is drawn only while the renderer knows the frame's
 pose. `update_grid`, `remove_grid` and `remove_frame` change or remove them.
+
+## Lines
+
+Polylines in the rendered world, such as a driven path, a planned path or the
+outline of a crop box. A GPU line is one pixel wide, so a strip is drawn as
+camera facing quads, one per segment, with a width in pixels. There are no
+joins and no anti-aliasing (the renderer has none): each segment sticks out
+half the width past its ends, so that consecutive segments overlap and leave
+no gap at a bend.
+
+```rust
+let path = renderer.create_line_strip(LineDescription {
+    points: vec![[0.0, 0.1, 0.0], [1.0, 0.1, 0.5], [2.0, 0.1, 0.5]], // world, Y up
+    colors: vec![[1.0, 0.5, 0.0]],  // one for the strip, or one per point
+    width_px: 3.0,                  // on the screen, at any distance
+    depth_test: true,               // voxels and meshes in front hide it
+});
+renderer.update_line_strip(path, longer_description);  // replaces everything
+renderer.remove_line_strip(path);
+```
+
+| Field | Meaning |
+|---|---|
+| `points` | World coordinates, each finite, at most `MAX_LINE_POINTS` (2^20). Fewer than 2 points draw nothing, which is not an error |
+| `colors` | sRGB, components in 0..1. Exactly one color for the whole strip, or one per point; between two points the color is interpolated in linear space |
+| `width_px` | From 1 to `MAX_LINE_WIDTH_PX` (32) pixels, constant on the screen whatever the distance |
+| `depth_test` | True: voxels and meshes in front of the strip hide it, and strips hide each other by depth. False: drawn over everything drawn before |
+
+- Strips are drawn after the voxels, the meshes and the grids, in the order they
+  were created. Ids count up from 0 and are never reused.
+- `update_line_strip` takes a whole description and uploads all the points:
+  call it when the path changed, not every frame. A frame uploads nothing
+  for strips.
+- A strip that goes behind the camera is cut at the near plane.
+- A description with a point that is not finite, a number of colors that is
+  neither 1 nor the number of points, a color component outside 0..1, a width
+  outside the range or too many points panics in Rust (`RangeError` in
+  JavaScript, where nothing is changed). So does an id that was removed or never
+  made. `LineDescription::validate` tells why.
+- In JavaScript `points` and `colors` are a flat `Float32Array` (`3 * n`
+  numbers, the fast path: a path of 100000 samples is one array, not 100000
+  objects) or an array of `[x, y, z]` arrays.
 
 ## Camera
 

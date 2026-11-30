@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use crate::wgpu_utils::*;
-use crate::{Renderer, camera, geometry, grid, mesh, vertex_arena::VertexArena};
+use crate::{Renderer, camera, geometry, grid, lines, mesh, vertex_arena::VertexArena};
 
 /// Black
 pub const DEFAULT_BACKGROUND_COLOR: [f32; 3] = [0.0; 3];
@@ -111,6 +111,12 @@ fn assert_layer(layer: u32) {
         layer < MAX_GEOMETRY_LAYERS,
         "geometry layer {layer} is not below {MAX_GEOMETRY_LAYERS}"
     );
+}
+
+fn assert_valid_line(description: &lines::LineDescription) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
 }
 
 fn colormap_params(configuration: &WgpuAcceleratedConfiguration) -> ColormapParams {
@@ -605,6 +611,7 @@ pub struct WgpuAccelerated {
     vertex_arena: VertexArena,
     assets: Assets,
     grids: grid::Grids,
+    lines: lines::LineBatch,
     frame_index: usize,
     frustum_culling: bool,
     drawn_chunks: u32,
@@ -638,6 +645,12 @@ impl WgpuAccelerated {
     /// Whether `grid_id` was returned by `create_grid` and not removed since.
     pub fn has_grid(&self, grid_id: u64) -> bool {
         self.grids.contains(grid_id)
+    }
+
+    /// Whether `line_id` was returned by `create_line_strip` and not removed
+    /// since.
+    pub fn has_line_strip(&self, line_id: u64) -> bool {
+        self.lines.contains(line_id)
     }
 
     /// Hides or shows the voxel geometry. It is kept while hidden, and
@@ -899,6 +912,7 @@ impl WgpuAccelerated {
         let vertex_arena = VertexArena::new(&device);
         let assets = Assets::new(&device, &queue);
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
+        let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Asset Pipeline Layout"),
@@ -998,6 +1012,7 @@ impl WgpuAccelerated {
             vertex_arena,
             assets,
             grids,
+            lines,
             frame_index: 0,
             frustum_culling: true,
             drawn_chunks: 0,
@@ -1155,6 +1170,8 @@ impl WgpuAccelerated {
             }
         }
         self.grids
+            .draw(&mut render_pass, &self.state.camera_bind_group);
+        self.lines
             .draw(&mut render_pass, &self.state.camera_bind_group);
     }
 
@@ -1351,6 +1368,9 @@ impl Renderer for WgpuAccelerated {
     type GridId = u64;
     type GridDescription = grid::GridDescription;
 
+    type LineId = u64;
+    type LineDescription = lines::LineDescription;
+
     type CameraState = camera::CameraState;
 
     /// Takes effect with the next frame. After a change of the size the next
@@ -1361,6 +1381,8 @@ impl Renderer for WgpuAccelerated {
             COLORMAP_PARAMS_OFFSET,
             bytemuck::bytes_of(&colormap_params(&configuration)),
         );
+        self.lines
+            .set_viewport(&self.state.queue, configuration.width, configuration.height);
         self.active_configuration = Some(configuration);
         self.configure_surface(false);
         self.submit_writes();
@@ -1524,6 +1546,27 @@ impl Renderer for WgpuAccelerated {
     /// When there is no such grid.
     fn remove_grid(&mut self, grid_id: Self::GridId) {
         self.grids.remove(grid_id);
+    }
+
+    fn create_line_strip(&mut self, description: Self::LineDescription) -> Self::LineId {
+        assert_valid_line(&description);
+        let id = self
+            .lines
+            .create(&self.state.device, &self.state.queue, &description);
+        self.submit_writes();
+        id
+    }
+
+    fn update_line_strip(&mut self, id: Self::LineId, description: Self::LineDescription) {
+        assert!(self.lines.contains(id), "line strip {id} does not exist");
+        assert_valid_line(&description);
+        self.lines
+            .update(&self.state.device, &self.state.queue, id, &description);
+        self.submit_writes();
+    }
+
+    fn remove_line_strip(&mut self, id: Self::LineId) {
+        self.lines.remove(id);
     }
 
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform) {
@@ -2064,6 +2107,181 @@ mod tests {
         assert!(
             grown < staged / 10,
             "{CALLS} tints without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
+    /// Line strips are upload paths of their own: creating one, replacing its
+    /// points and dropping it all stage queue writes, whose copies have to be
+    /// freed without a frame.
+    #[test]
+    fn line_uploads_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, lines::LineDescription, wgpu_utils::test_support::TestGpu};
+
+        const POINTS: usize = 10_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 100;
+        // A point is a position and a color
+        const UPDATE_BYTES: isize = (POINTS * std::mem::size_of::<[f32; 6]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let strip = |version: usize| LineDescription {
+            points: (0..POINTS)
+                .map(|k| [k as f32 * 1.0e-3, version as f32, 0.0])
+                .collect(),
+            colors: vec![[0.25, 0.5, 0.75]; POINTS],
+            width_px: 2.0,
+            depth_test: true,
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_line_strip(strip(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_line_strip(id, strip(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Creating and removing strips over and over neither stages nor allocates for good
+        renderer.remove_line_strip(id);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            let id = renderer.create_line_strip(strip(version));
+            renderer.remove_line_strip(id);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} creations and removals of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// A strip that goes behind the camera is cut at the near plane: it looks
+    /// like the strip that ends there.
+    #[test]
+    fn line_strip_behind_the_camera_is_cut_at_the_near_plane() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, camera::OrbitCamera, lines::LineDescription,
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 32;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        // The camera is at z = 5 looking down the z axis, its near plane at
+        // z = 4.9. The strip starts below the axis in view and ends 45 units
+        // behind the camera.
+        let strip = |end: [f32; 3]| LineDescription {
+            points: vec![[0.0, -1.0, 0.0], end],
+            colors: vec![[1.0, 1.0, 1.0]],
+            width_px: 3.0,
+            depth_test: true,
+        };
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; (size * size * 4) as usize];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            output
+        };
+        let behind = renderer.create_line_strip(strip([-4.0, -1.0, 50.0]));
+        let uncut = frame(&mut renderer);
+        // Just short of where the strip crosses the near plane
+        let at_the_plane = 4.89 / 50.0;
+        renderer.update_line_strip(behind, strip([-4.0 * at_the_plane, -1.0, 4.89]));
+        let cut = frame(&mut renderer);
+
+        let lit = |output: &[u8]| {
+            output
+                .chunks(4)
+                .filter(|pixel| pixel[..3] != [0; 3])
+                .count()
+        };
+        assert!(lit(&cut) > 10, "{} pixels drawn", lit(&cut));
+        let different = uncut
+            .chunks(4)
+            .zip(cut.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            different <= 2,
+            "{different} pixels differ from the strip cut by hand"
+        );
+    }
+
+    /// The frame size, which the line shader needs to give lines a width in
+    /// pixels, is written by `configure`: those writes are freed without a
+    /// frame too.
+    #[test]
+    fn line_viewport_writes_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the frame size, as the shader reads it
+        const BYTES_PER_CALL: isize = std::mem::size_of::<[f32; 4]>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let configuration = |size: u32| WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.configure(configuration(16));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            renderer.configure(configuration(16 + call % 2));
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} resizes without a frame left {grown} bytes behind of the {staged} they wrote"
         );
     }
 

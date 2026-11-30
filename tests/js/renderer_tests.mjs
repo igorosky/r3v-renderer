@@ -1110,6 +1110,9 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.upload_asset(mesh, 1),
         () => renderer.set_asset_visibility(0, false),
         () => renderer.create_grid({}),
+        () => renderer.create_line_strip(acrossTheFrame()),
+        () => renderer.update_line_strip(0, acrossTheFrame()),
+        () => renderer.remove_line_strip(0),
         () => renderer.set_frame_transform("base_link", IDENTITY),
     ].map((call) => throws(call, Error, "still running"));
     await pending;
@@ -1494,6 +1497,150 @@ async function renderer_grid_checks_arguments() {
     await throws(() => renderer.remove_frame(5), TypeError, "frame");
 }
 
+// ----------------------------------------------------------- line strips
+
+const RED_BGR = [0, 0, 255];
+
+/** A strip of the width in pixels, across the middle of the frame of the default camera. */
+function acrossTheFrame(fields = {}) {
+    return {
+        points: new Float32Array([-10, 0, 0, 10, 0, 0]),
+        colors: new Float32Array([1, 0, 0]),
+        width_px: 4,
+        depth_test: true,
+        ...fields,
+    };
+}
+
+async function renderer_draws_line_strips() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const empty = await renderNow(renderer, camera, w, h);
+    check(countLit(empty, w, h) === 0);
+
+    // The flat Float32Array form is the fast one
+    const first = renderer.create_line_strip(acrossTheFrame());
+    check(first === 0);
+    const flat = await renderNow(renderer, camera, w, h);
+    check(pixelIs(flat, w, 16, 16, RED_BGR) || pixelIs(flat, w, 16, 15, RED_BGR), "no red strip in the middle");
+    check(pixelIs(flat, w, 2, 15, RED_BGR) && pixelIs(flat, w, w - 3, 15, RED_BGR), "the strip stops short");
+    check(!lit(flat, w, 16, 8) && !lit(flat, w, 16, 24), "the strip is wider than it should be");
+
+    // Arrays of numbers give the same frame
+    const second = renderer.create_line_strip({
+        points: [[-10, 0, 0], [10, 0, 0]],
+        colors: [[1, 0, 0]],
+        width_px: 4,
+        depth_test: true,
+    });
+    check(second === 1);
+    renderer.remove_line_strip(first);
+    check(same([...await renderNow(renderer, camera, w, h)], [...flat]));
+
+    // A color per point, as flat numbers and as arrays
+    const gradient = { points: [[-10, 0, 0], [10, 0, 0]], width_px: 4, depth_test: true };
+    renderer.update_line_strip(second, { ...gradient, colors: [[1, 0, 0], [0, 0, 1]] });
+    const arrays = await renderNow(renderer, camera, w, h);
+    const [leftBlue, leftRed] = [arrays[(15 * w + 4) * 4], arrays[(15 * w + 4) * 4 + 2]];
+    const [rightBlue, rightRed] = [arrays[(15 * w + 27) * 4], arrays[(15 * w + 27) * 4 + 2]];
+    check(leftRed > leftBlue && rightBlue > rightRed, `${fmt([leftRed, leftBlue, rightRed, rightBlue])}`);
+    renderer.update_line_strip(second, {
+        ...gradient,
+        points: new Float32Array([-10, 0, 0, 10, 0, 0]),
+        colors: new Float32Array([1, 0, 0, 0, 0, 1]),
+    });
+    check(same([...await renderNow(renderer, camera, w, h)], [...arrays]));
+
+    // A path of 100000 samples is two typed arrays, not 100000 objects
+    const samples = 100000;
+    const path = new Float32Array(3 * samples);
+    for (let k = 0; k < samples; k++) {
+        const t = k / (samples - 1);
+        path.set([-4 + 8 * t, Math.sin(t * 20) * 0.5, 0], 3 * k);
+    }
+    renderer.update_line_strip(second, { points: path, colors: new Float32Array([0, 1, 0]), width_px: 2, depth_test: false });
+    const wave = await renderNow(renderer, camera, w, h);
+    check(countPixels(wave, w, h, [0, 255, 0]) > 20, "the long path is not drawn");
+
+    // Removed strips are gone, ids are not reused, fewer than 2 points draw nothing
+    renderer.remove_line_strip(second);
+    check(same([...await renderNow(renderer, camera, w, h)], [...empty]));
+    const third = renderer.create_line_strip(acrossTheFrame({ points: new Float32Array([1, 2, 3]), colors: [[1, 1, 1]] }));
+    check(third === 2);
+    check(same([...await renderNow(renderer, camera, w, h)], [...empty]));
+}
+
+async function renderer_line_strip_checks_arguments() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const create = (fields) => () => renderer.create_line_strip(acrossTheFrame(fields));
+    const at = (point) => new Float32Array([-1, 0, 0, ...point]);
+
+    await throws(create({ points: at([NaN, 0, 0]) }), RangeError, "line point 1 is not finite");
+    await throws(create({ points: at([0, Infinity, 0]) }), RangeError, "not finite");
+    await throws(create({ points: [[0, 0, 0], [0, 0, -Infinity]] }), RangeError, "not finite");
+    await throws(create({ points: [[0, 0, 0], [0, 0, 1e300]] }), RangeError, "not finite");
+    await throws(create({ colors: new Float32Array(9) }), RangeError, "one color or one per point (2)");
+    await throws(create({ colors: [] }), RangeError, "one color or one per point");
+    await throws(create({ points: new Float32Array(9), colors: [[1, 0, 0], [0, 1, 0]] }), RangeError, "one color or one per point (3)");
+    await throws(create({ colors: [[1.5, 0, 0]] }), RangeError, "between 0 and 1");
+    await throws(create({ colors: new Float32Array([0, -0.5, 0]) }), RangeError, "between 0 and 1");
+    for (const width_px of [0, 0.5, 33, NaN, Infinity, -1]) {
+        await throws(create({ width_px }), RangeError, "line width");
+    }
+    await throws(create({ points: new Float32Array(7) }), RangeError, "3 per entry");
+    await throws(create({ colors: new Float32Array(4) }), RangeError, "3 per entry");
+    const most = 2 ** 20;
+    await throws(create({ points: new Float32Array(3 * (most + 1)) }), RangeError, "at most 1048576");
+    await throws(create({ points: new Array(most + 1) }), RangeError, "at most 1048576");
+    await throws(create({ colors: new Float32Array(3 * (most + 1)) }), RangeError, "at most 1048576");
+
+    await throws(create({ points: 5 }), TypeError, "description.points");
+    await throws(create({ points: new Float64Array(6) }), TypeError, "description.points");
+    await throws(create({ points: [[0, 0], [1, 1]] }), TypeError, "description.points[0]");
+    await throws(create({ points: [[0, 0, 0], [0, "1", 0]] }), TypeError, "description.points[1][1]");
+    await throws(create({ colors: "red" }), TypeError, "description.colors");
+    await throws(create({ colors: undefined }), TypeError, "description.colors");
+    await throws(create({ width_px: "3" }), TypeError, "description.width_px");
+    await throws(create({ width_px: undefined }), TypeError, "description.width_px");
+    await throws(create({ depth_test: 1 }), TypeError, "description.depth_test");
+    await throws(create({ depth_test: undefined }), TypeError, "description.depth_test");
+    await throws(() => renderer.create_line_strip(null), TypeError, "description");
+    await throws(() => renderer.create_line_strip(), TypeError, "description");
+
+    // The widest, narrowest and longest strips are fine
+    const widest = renderer.create_line_strip(acrossTheFrame({ width_px: 32 }));
+    check(widest === 0, "failed calls took ids");
+    renderer.update_line_strip(widest, acrossTheFrame({ width_px: 1 }));
+    renderer.update_line_strip(widest, acrossTheFrame({ points: new Float32Array(3 * most), colors: [[0, 0, 0]] }));
+    renderer.update_line_strip(widest, acrossTheFrame());
+
+    // A failed update changes nothing
+    const before = [...await renderNow(renderer, camera, w, h)];
+    check(countLit(Uint8Array.from(before), w, h) > 0);
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ width_px: 100 })), RangeError, "line width");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ points: [[NaN, 0, 0], [0, 0, 0]] })), RangeError, "not finite");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ colors: [] })), RangeError, "one color");
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // Unknown and removed ids
+    await throws(() => renderer.update_line_strip(widest + 1, acrossTheFrame()), RangeError, "line strip 1");
+    await throws(() => renderer.remove_line_strip(widest + 1), RangeError, "line strip 1");
+    for (const id of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.remove_line_strip(id), RangeError, "id");
+        await throws(() => renderer.update_line_strip(id, acrossTheFrame()), RangeError, "id");
+    }
+    for (const id of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.remove_line_strip(id), TypeError, "id");
+    }
+    renderer.remove_line_strip(widest);
+    await throws(() => renderer.remove_line_strip(widest), RangeError, "line strip 0");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame()), RangeError, "line strip 0");
+    check(renderer.create_line_strip(acrossTheFrame()) === 1);
+}
+
 const TEST_CASES = [
     module_exports_its_classes,
     point_i_has_the_voxelizer_interface,
@@ -1560,6 +1707,8 @@ const TEST_CASES = [
     renderer_draws_grids,
     renderer_grid_follows_frames,
     renderer_grid_checks_arguments,
+    renderer_draws_line_strips,
+    renderer_line_strip_checks_arguments,
 ];
 
 process.exit(await main(TEST_CASES));
