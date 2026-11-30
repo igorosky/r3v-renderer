@@ -259,6 +259,17 @@ cargo doc --no-deps --open  # Rust API reference
 cargo bench --bench frustum_culling
 ```
 
+- Docker: `docker/test.sh <group>` runs `./test.sh <group>` in a dev image
+  (`docker/dev.Dockerfile`: Rust with clippy, rustfmt and the wasm target,
+  wasm-pack, Node.js 24, a C/C++ toolchain, python3 and lavapipe pinned to Mesa
+  24.0.5, as in CI), so only Docker is needed on the host. The image
+  `r3v-renderer-dev` is built on the first run. The working tree is mounted at
+  `/src`, the cargo registry and the build output live in the volumes
+  `r3v-cargo` and `r3v-target`, and the container runs as you.
+  `docker/test.sh core -- --test layers` (or `--lib <name>`, or a test name)
+  runs cargo test alone with the features of the group, `docker/test.sh fmt`
+  checks the formatting and `docker/test.sh shell` opens bash in the
+  container. `docker volume rm r3v-cargo r3v-target` frees the space.
 - Every group needs a GPU. The software Vulkan driver lavapipe
   (`mesa-vulkan-drivers`) is enough.
 - `c` needs a C and C++ compiler, `python` needs `python3`, `js` needs
