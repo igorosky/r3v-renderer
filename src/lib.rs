@@ -212,7 +212,22 @@ pub trait Renderer {
     /// first frame and can be called again at any time.
     fn configure(&mut self, configuration: Self::Configuration);
     /// Applies a change of the voxel geometry.
+    ///
+    /// Same as `update_geometry_layer(0, geometry_delta)`.
     fn update_geometry(&mut self, geometry_delta: Self::GeometryDelta);
+    /// Like `update_geometry` for geometry layer `layer`, which has chunks
+    /// of its own: the same chunk index in two layers makes two chunks.
+    /// Layers are numbered `0..renderer::MAX_GEOMETRY_LAYERS` and start
+    /// empty, visible and drawn by the colormap. Panics for a layer beyond.
+    fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta);
+    /// Drops every chunk of `layer`. Its visibility and color stay.
+    fn clear_geometry_layer(&mut self, layer: u32);
+    /// Shows or hides `layer` (shown by default). Its chunks are kept and
+    /// updates still apply while it is hidden.
+    fn set_geometry_layer_visible(&mut self, layer: u32, visible: bool);
+    /// Draws `layer` in one flat color, sRGB with components in 0..1, still
+    /// lit, instead of by the colormap. `None` goes back to the colormap.
+    fn set_geometry_layer_color(&mut self, layer: u32, color: Option<[f32; 3]>);
     /// Uploads a mesh and returns the ids of its `instances` instances. They are
     /// visible and placed at the origin of the world.
     fn upload_asset(

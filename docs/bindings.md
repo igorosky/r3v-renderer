@@ -100,6 +100,12 @@ Differences from the other languages:
 - While a render is pending, every other call on that renderer throws (and
   `render` rejects). Await each frame before the next call.
 - `get_output_geometry_delta()` returns `undefined` when nothing changed.
+- Geometry layers (see the [guide](guide.md#layers)) are JavaScript and Rust
+  only so far: `update_geometry_layer(layer, delta)`,
+  `clear_geometry_layer(layer)`, `set_geometry_layer_visible(layer, visible)`
+  and `set_geometry_layer_color(layer, [r, g, b] | null)`. A layer is an
+  integer from 0 to 63, anything else is a `RangeError` (a `TypeError` for a
+  non number), and so is a color component outside 0..1.
 - Inputs are read by property name, so plain objects work
   (`{ x, y, z, i }` for a block). Vectors are arrays of numbers.
 - Data that only comes out (triangle chunks, URDF descriptions, robot

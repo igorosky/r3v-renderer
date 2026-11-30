@@ -40,6 +40,9 @@ flowchart LR
 - **Incremental tessellation.** The map is split into chunks and only changed
   chunks are rebuilt and uploaded. Optional marching cubes smooths the surface.
 - **Frustum culling.** Chunks outside the camera view are skipped.
+- **Layers.** Voxel geometry in up to 64 layers, each with its own chunks,
+  visibility and optional flat tint (a coarse map next to a fine crop, or one
+  layer per time bucket).
 - **Colormaps.** Voxels are colored by distance from the camera (turbo) or by
   height (hypsometric, continuous or in bands).
 - **Robots and meshes.** URDF robots posed from joint values, STL and OBJ

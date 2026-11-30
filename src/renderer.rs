@@ -16,6 +16,22 @@ pub const DEFAULT_HEIGHT_KNEE: f32 = 0.5;
 /// Usual [`TerrainColoring::height_gain`]
 pub const DEFAULT_HEIGHT_GAIN: f32 = 0.35;
 
+/// Number of geometry layers: they are numbered `0..MAX_GEOMETRY_LAYERS`.
+/// Layer 0 is the one `Renderer::update_geometry` fills. The limit lets the
+/// layers shown be one bit each of a mask, and the tints one small uniform
+/// buffer.
+pub const MAX_GEOMETRY_LAYERS: u32 = 64;
+const _: () = assert!(MAX_GEOMETRY_LAYERS == u64::BITS);
+
+/// Bytes between the styles of two layers in the uniform buffer they share:
+/// the style of a layer is bound at an offset, which has to be a multiple of
+/// at most 256 (`min_uniform_buffer_offset_alignment`, 256 in the default
+/// limits).
+const LAYER_STYLE_STRIDE: wgpu::BufferAddress = 256;
+/// Bytes of the style of one layer, a `vec4<f32>`.
+const LAYER_STYLE_SIZE: wgpu::BufferAddress =
+    std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress;
+
 /// Format of the frames `render` returns: BGRA, 8 bit sRGB.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
 
@@ -90,6 +106,13 @@ impl Default for TerrainColoring {
     }
 }
 
+fn assert_layer(layer: u32) {
+    assert!(
+        layer < MAX_GEOMETRY_LAYERS,
+        "geometry layer {layer} is not below {MAX_GEOMETRY_LAYERS}"
+    );
+}
+
 fn colormap_params(configuration: &WgpuAcceleratedConfiguration) -> ColormapParams {
     let coloring = &configuration.terrain_coloring;
     let origin = if coloring.relative_to_robot {
@@ -118,6 +141,9 @@ struct WgpuAcceleratedState {
     pub camera_bind_group: wgpu::BindGroup,
     pub colormap_buffer: wgpu::Buffer,
     pub colormap_bind_group: wgpu::BindGroup,
+    /// The style of every geometry layer, `LAYER_STYLE_STRIDE` apart
+    pub layer_style_buffer: wgpu::Buffer,
+    pub layer_style_bind_group: wgpu::BindGroup,
     /// What every pipeline draws into: `OFFSCREEN_FORMAT` for `render`, the
     /// surface's sRGB view format for `present`
     pub color_format: wgpu::TextureFormat,
@@ -583,6 +609,8 @@ pub struct WgpuAccelerated {
     frustum_culling: bool,
     drawn_chunks: u32,
     environment_visible: bool,
+    /// The geometry layers drawn, a bit each
+    visible_layers: u64,
 }
 
 impl WgpuAccelerated {
@@ -597,9 +625,14 @@ impl WgpuAccelerated {
         self.frustum_culling
     }
 
-    /// Voxel chunks drawn in the last frame, and all there are.
+    /// `(drawn, total)` of the last frame: the chunks of the visible geometry
+    /// layers that were in view, and all of them. The chunks of hidden layers
+    /// count in neither.
     pub fn drawn_chunks(&self) -> (u32, u32) {
-        (self.drawn_chunks, self.vertex_arena.draw_count())
+        (
+            self.drawn_chunks,
+            self.vertex_arena.chunk_count(self.visible_layers),
+        )
     }
 
     /// Whether `grid_id` was returned by `create_grid` and not removed since.
@@ -775,12 +808,48 @@ impl WgpuAccelerated {
             }],
         });
 
+        // Geometry layer styles
+        let layer_style_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Layer Style Buffer"),
+            size: LAYER_STYLE_STRIDE * MAX_GEOMETRY_LAYERS as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            // Zeroed: every layer uses the colormap
+            mapped_at_creation: false,
+        });
+        let layer_style_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Layer Style Bind Group Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(LAYER_STYLE_SIZE),
+                    },
+                    count: None,
+                }],
+            });
+        let layer_style_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Layer Style Bind Group"),
+            layout: &layer_style_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer_style_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(LAYER_STYLE_SIZE),
+                }),
+            }],
+        });
+
         let environment_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Environment Pipeline Layout"),
                 bind_group_layouts: &[
                     Some(&camera_bind_group_layout),
                     Some(&colormap_bind_group_layout),
+                    Some(&layer_style_bind_group_layout),
                 ],
                 immediate_size: 0,
             });
@@ -916,6 +985,8 @@ impl WgpuAccelerated {
             camera_bind_group,
             colormap_buffer,
             colormap_bind_group,
+            layer_style_buffer,
+            layer_style_bind_group,
             color_format,
         };
 
@@ -931,6 +1002,7 @@ impl WgpuAccelerated {
             frustum_culling: true,
             drawn_chunks: 0,
             environment_visible: true,
+            visible_layers: u64::MAX,
         })
     }
 
@@ -999,15 +1071,13 @@ impl WgpuAccelerated {
     fn prepare_frame(&mut self, camera_state: &camera::CameraState) {
         self.assets.flush_instances(&self.state.queue);
         self.grids.prepare(&self.state.device, &self.state.queue);
-        self.drawn_chunks = if self.frustum_culling {
-            self.vertex_arena.cull(
-                &self.state.device,
-                &self.state.queue,
-                &camera_state.frustum(),
-            )
-        } else {
-            self.vertex_arena.draw_count()
-        };
+        let frustum = self.frustum_culling.then(|| camera_state.frustum());
+        self.drawn_chunks = self.vertex_arena.cull(
+            &self.state.device,
+            &self.state.queue,
+            frustum.as_ref(),
+            self.visible_layers,
+        );
         self.state.queue.write_buffer(
             &self.state.camera_uniform_buffer,
             0,
@@ -1049,18 +1119,24 @@ impl WgpuAccelerated {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let draw_count = self.drawn_chunks;
-        let draw_buffer = if self.frustum_culling {
-            self.vertex_arena.visible_buffer()
-        } else {
-            self.vertex_arena.draw_buffer()
-        };
-        if draw_count > 0 && self.environment_visible {
+        if self.drawn_chunks > 0 && self.environment_visible {
             render_pass.set_pipeline(&self.state.environment_pipeline);
             render_pass.set_bind_group(0, &self.state.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_arena.vertex_buffer().slice(..));
-            render_pass.multi_draw_indirect(draw_buffer, 0, draw_count);
+            // One draw per layer, each with the style of the layer
+            for (layer, draws) in self.vertex_arena.layer_ranges() {
+                render_pass.set_bind_group(
+                    2,
+                    &self.state.layer_style_bind_group,
+                    &[*layer * LAYER_STYLE_STRIDE as u32],
+                );
+                render_pass.multi_draw_indirect(
+                    self.vertex_arena.visible_buffer(),
+                    draws.start as wgpu::BufferAddress * DRAW_ARGS_STRIDE,
+                    draws.len() as u32,
+                );
+            }
         }
         if !self.assets.is_empty() {
             render_pass.set_pipeline(&self.state.asset_pipeline);
@@ -1311,6 +1387,11 @@ impl Renderer for WgpuAccelerated {
     }
 
     fn update_geometry(&mut self, geometry_delta: Self::GeometryDelta) {
+        self.update_geometry_layer(0, geometry_delta);
+    }
+
+    fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta) {
+        assert_layer(layer);
         let device = &self.state.device;
         let queue = &self.state.queue;
         let mut vertices = Vec::new();
@@ -1321,9 +1402,39 @@ impl Renderer for WgpuAccelerated {
         {
             vertices.clear();
             vertices.extend(quads.iter().flat_map(|triangle| triangle.to_vertices()));
-            self.vertex_arena.set_chunk(device, queue, index, &vertices);
+            self.vertex_arena
+                .set_chunk(device, queue, layer, index, &vertices);
         }
         self.vertex_arena.finish_update(device, queue);
+        self.submit_writes();
+    }
+
+    fn clear_geometry_layer(&mut self, layer: u32) {
+        assert_layer(layer);
+        self.vertex_arena.clear_layer(layer);
+        self.vertex_arena
+            .finish_update(&self.state.device, &self.state.queue);
+        self.submit_writes();
+    }
+
+    fn set_geometry_layer_visible(&mut self, layer: u32, visible: bool) {
+        assert_layer(layer);
+        if visible {
+            self.visible_layers |= 1 << layer;
+        } else {
+            self.visible_layers &= !(1 << layer);
+        }
+    }
+
+    fn set_geometry_layer_color(&mut self, layer: u32, color: Option<[f32; 3]>) {
+        assert_layer(layer);
+        let [r, g, b] = color.unwrap_or([0.0; 3]).map(|c| srgb_to_linear(c) as f32);
+        let style = [r, g, b, if color.is_some() { 1.0 } else { 0.0 }];
+        self.state.queue.write_buffer(
+            &self.state.layer_style_buffer,
+            layer as wgpu::BufferAddress * LAYER_STYLE_STRIDE,
+            bytemuck::bytes_of(&style),
+        );
         self.submit_writes();
     }
 
@@ -1821,6 +1932,103 @@ mod tests {
             grown < update_bytes,
             "{UPDATES} updates of {update_bytes} bytes without a frame left {grown} bytes behind"
         );
+    }
+
+    /// Layers are another upload path: what they stage is freed without a
+    /// frame too, and clearing a layer gives its buffer space back.
+    #[test]
+    fn layer_uploads_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Renderer,
+            geometry::{DiscretePoint, RealTriangle, TriangleChunk},
+            wgpu_utils::{VERTEX_STRIDE, test_support::TestGpu},
+        };
+
+        const LAYER: u32 = 3;
+        const CHUNKS: i32 = 64;
+        const TRIANGLES: usize = 1000;
+        const UPDATES: usize = 50;
+        const CYCLES: usize = 200;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let update = |version: usize| -> Vec<TriangleChunk> {
+            (0..CHUNKS)
+                .map(|i| TriangleChunk {
+                    index: DiscretePoint {
+                        x: i * 16,
+                        y: 0,
+                        z: 0,
+                    },
+                    triangles: (0..TRIANGLES)
+                        .map(|t| {
+                            let x = i as f32 + t as f32 * 1.0e-3;
+                            let y = version as f32;
+                            RealTriangle {
+                                v0: [x, y, 0.0],
+                                v1: [x + 1.0, y, 0.0],
+                                v2: [x, y + 1.0, 0.0],
+                            }
+                        })
+                        .collect(),
+                })
+                .collect()
+        };
+        let update_bytes = (CHUNKS as usize * TRIANGLES * 3) as isize * VERTEX_STRIDE as isize;
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.update_geometry_layer(LAYER, update(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_geometry_layer(LAYER, update(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < update_bytes,
+            "{UPDATES} updates of {update_bytes} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Filling and clearing over and over neither stages nor allocates for good
+        renderer.clear_geometry_layer(LAYER);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            renderer.update_geometry_layer(LAYER, update(version));
+            renderer.clear_geometry_layer(LAYER);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= update_bytes,
+            "{CYCLES} fills and clears of {update_bytes} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "layer")]
+    fn layers_are_numbered_below_the_maximum() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.update_geometry_layer(super::MAX_GEOMETRY_LAYERS, Vec::new());
     }
 
     /// A canvas can take an RGBA format rather than the offscreen BGRA one:

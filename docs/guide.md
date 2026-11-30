@@ -6,6 +6,7 @@
 - [Voxel input](#voxel-input)
 - [Tesselator](#tesselator)
 - [Renderer](#renderer)
+- [Layers](#layers)
 - [Meshes](#meshes)
 - [Robots](#robots)
 - [Grids](#grids)
@@ -141,7 +142,44 @@ axis, with the turbo colormap running once over `color_depth_range`.
 
 The renderer skips chunks outside the camera view. It is on by default,
 `set_frustum_culling(false)` turns it off and `drawn_chunks()` returns
-`(drawn, total)` of the last frame.
+`(drawn, total)` of the last frame (of the visible [layers](#layers)).
+
+## Layers
+
+Voxel geometry goes into numbered layers, `0` to `MAX_GEOMETRY_LAYERS - 1`
+(`renderer::MAX_GEOMETRY_LAYERS`, 64). A layer keeps chunks of its own: the
+same chunk index in two layers is two chunks, so a coarse map and a fine crop
+made by tesselators with different voxel sizes do not overwrite each other.
+`update_geometry(delta)` is `update_geometry_layer(0, delta)`; a program that
+never names a layer works on layer 0 only, drawn by the colormap as before.
+
+```rust
+renderer.update_geometry_layer(0, coarse_delta);          // whole map, voxel size 0.2
+renderer.update_geometry_layer(1, fine_delta);            // crop box, voxel size 0.05
+renderer.set_geometry_layer_color(1, Some([1.0, 0.5, 0.0])); // flat orange, still lit
+renderer.set_geometry_layer_visible(0, false);            // hide the coarse map
+renderer.clear_geometry_layer(1);                         // drop every chunk of layer 1
+```
+
+- Layers start empty, visible and drawn by the colormap.
+- `set_geometry_layer_visible(layer, false)` hides a layer without touching its
+  chunks: updates still apply and showing it again needs no new tesselation.
+- `set_geometry_layer_color(layer, Some([r, g, b]))` draws the layer in one flat
+  sRGB color (components in 0..1), lit like the rest, instead of by the
+  colormap. `None` goes back to the colormap. Colormap settings
+  (`TerrainColoring`, `color_depth_range`) do not change a tinted layer.
+- `clear_geometry_layer(layer)` drops every chunk of the layer. Its visibility
+  and tint stay.
+- A layer number from `MAX_GEOMETRY_LAYERS` on panics in Rust (`RangeError` in
+  JavaScript).
+- `drawn_chunks()` counts the chunks of visible layers only, both the drawn
+  ones and the total.
+- Layers are drawn one after the other, in layer order, with the depth buffer
+  shared. They are kept apart by number, not by drawing order.
+
+Layers also serve to color by something the renderer does not know, such as the
+time a voxel was first seen: put each time bucket into a layer and give each a
+tint.
 
 ## Meshes
 

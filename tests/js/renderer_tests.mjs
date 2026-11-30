@@ -1103,6 +1103,10 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.render_rgba(state, new Uint8Array(64)),
         () => renderer.configure(new rr.WgpuRendererConfiguration(8, 8)),
         () => renderer.update_geometry(delta),
+        () => renderer.update_geometry_layer(1, delta),
+        () => renderer.clear_geometry_layer(1),
+        () => renderer.set_geometry_layer_visible(1, false),
+        () => renderer.set_geometry_layer_color(1, null),
         () => renderer.upload_asset(mesh, 1),
         () => renderer.set_asset_visibility(0, false),
         () => renderer.create_grid({}),
@@ -1155,6 +1159,93 @@ async function renderer_hides_the_environment() {
     renderer.update_geometry(tesselator.get_output_geometry_delta());
     renderer.set_environment_visible(true);
     check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+}
+
+/** The pixel at (x, y) as [b, g, r]. */
+function bgr(frame, width, x, y) {
+    const offset = (y * width + x) * 4;
+    return [frame[offset], frame[offset + 1], frame[offset + 2]];
+}
+
+async function renderer_layers_are_independent() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    // Two blocks of the same chunk (0, 0, 0): voxels 0..4 and 4..8 in x, 4..8 in y, 2..4 in z. Seen from the front
+    // with the middle between them, the left pixel is on layer 0's block and the right one on layer 1's.
+    const tesselator = makeTesselator(1.0);
+    tesselator.update_input_geometry([new rr.PointI(0, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(0, tesselator.get_output_geometry_delta());
+    const other = makeTesselator(1.0);
+    other.update_input_geometry([new rr.PointI(4, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(1, other.get_output_geometry_delta());
+    const camera = new rr.OrbitCamera([4, 6, 3], 10);
+    const [left, right, y] = [10, 22, h / 2];
+    const frame = await renderNow(renderer, camera, w, h);
+    check(lit(frame, w, left, y) && lit(frame, w, right, y));
+
+    // Hiding a layer hides its block only, and showing it brings back the same frame.
+    renderer.set_geometry_layer_visible(0, false);
+    let now = await renderNow(renderer, camera, w, h);
+    check(!lit(now, w, left, y) && lit(now, w, right, y));
+    renderer.set_geometry_layer_visible(0, true);
+    check(same([...await renderNow(renderer, camera, w, h)], [...frame]));
+
+    // The tint replaces the colormap of its layer, lit but flat.
+    renderer.set_geometry_layer_color(0, [1, 0, 0]);
+    now = await renderNow(renderer, camera, w, h);
+    const [b, g, r] = bgr(now, w, left, y);
+    // The front faces are lit dimly (the light comes from above), so only the hue is checked.
+    check(r > 100 && g < 40 && b < 40, fmt([r, g, b]));
+    check(same(bgr(now, w, right, y), bgr(frame, w, right, y)));
+    renderer.set_geometry_layer_color(0, null);
+    check(same([...await renderNow(renderer, camera, w, h)], [...frame]));
+
+    // Clearing a layer drops its chunks and keeps the other layer, visibility and tint.
+    renderer.set_geometry_layer_color(1, [0, 1, 0]);
+    renderer.clear_geometry_layer(1);
+    now = await renderNow(renderer, camera, w, h);
+    check(lit(now, w, left, y) && !lit(now, w, right, y));
+    other.update_input_geometry([new rr.PointI(4, 4, 2, 0)]);
+    other.get_output_geometry_delta();
+    other.update_input_geometry([new rr.PointI(4, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(1, other.get_output_geometry_delta());
+    now = await renderNow(renderer, camera, w, h);
+    const [blue, green, red] = bgr(now, w, right, y);
+    check(green > 100 && red < 40 && blue < 40, fmt([red, green, blue]));
+}
+
+async function renderer_layer_arguments_are_checked() {
+    const renderer = await makeRenderer(4, 4);
+    const tesselator = makeTesselator(1.0);
+    tesselator.update_input_geometry([new rr.PointI(0, 0, 0, 1)]);
+    const delta = tesselator.get_output_geometry_delta();
+    const chunks = delta.length;
+
+    const bad = [[64, RangeError], [-1, RangeError], [1.5, RangeError], ["0", TypeError], [NaN, RangeError],
+        [undefined, TypeError], [null, TypeError]];
+    for (const [layer, cls] of bad) {
+        await throws(() => renderer.update_geometry_layer(layer, delta), cls, "layer");
+        await throws(() => renderer.clear_geometry_layer(layer), cls, "layer");
+        await throws(() => renderer.set_geometry_layer_visible(layer, true), cls, "layer");
+        await throws(() => renderer.set_geometry_layer_color(layer, null), cls, "layer");
+    }
+    // The delta is not taken by a call that fails.
+    check(delta.length === chunks);
+
+    for (const color of [[1.5, 0, 0], [0, -0.5, 0], [0, 0, NaN]]) {
+        await throws(() => renderer.set_geometry_layer_color(0, color), RangeError, "color");
+    }
+    for (const color of ["red", [1, 0], [1, 0, 0, 0], {}, undefined, 5]) {
+        await throws(() => renderer.set_geometry_layer_color(0, color), TypeError, "color");
+    }
+
+    // The first and the last layer work, the delta is taken by the first call that works.
+    renderer.set_geometry_layer_color(63, [0, 0.5, 1]);
+    renderer.set_geometry_layer_color(63, null);
+    renderer.set_geometry_layer_visible(63, false);
+    renderer.clear_geometry_layer(63);
+    renderer.update_geometry_layer(63, delta);
+    await throws(() => renderer.update_geometry_layer(0, delta), Error, "update_geometry");
 }
 
 async function renderer_canvas_checks_arguments() {
@@ -1459,6 +1550,8 @@ const TEST_CASES = [
     renderer_is_busy_while_rendering,
     renderer_survives_a_detached_out,
     renderer_hides_the_environment,
+    renderer_layers_are_independent,
+    renderer_layer_arguments_are_checked,
     renderer_canvas_checks_arguments,
     urdf_description_reads_everything,
     urdf_data_is_plain,

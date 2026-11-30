@@ -1,9 +1,16 @@
+use std::ops::Range;
+
 use rustc_hash::FxHashMap;
 use wgpu::util::DrawIndirectArgs;
 
 use crate::camera::Frustum;
 use crate::geometry::{DiscretePoint, Vertex};
+use crate::renderer::MAX_GEOMETRY_LAYERS;
 use crate::wgpu_utils::*;
+
+/// Chunks are keyed by layer and chunk index, so layers can hold chunks of
+/// the same index (voxels of different sizes, say) next to each other.
+type ChunkKey = (u32, DiscretePoint);
 
 const MIN_CLASS_SHIFT: u32 = 6;
 const INITIAL_VERTEX_CAPACITY: usize = 1 << 16;
@@ -45,18 +52,23 @@ pub(crate) struct VertexArena {
     free_lists: Vec<Vec<u32>>,
     free_slots: u32,
 
-    chunks: FxHashMap<DiscretePoint, ChunkAlloc>,
+    chunks: FxHashMap<ChunkKey, ChunkAlloc>,
+    /// Chunks of each layer
+    layer_chunks: [u32; MAX_GEOMETRY_LAYERS as usize],
 
     draws: Vec<DrawIndirectArgs>,
-    draw_owners: Vec<DiscretePoint>,
+    draw_owners: Vec<ChunkKey>,
     draw_bounds: Vec<Bounds>,
-    draw_buffer: wgpu::Buffer,
-    draw_capacity: usize,
-    draws_dirty: bool,
 
+    /// What `cull` picked: the draws of each layer one after the other, in
+    /// layer order
     visible_draws: Vec<DrawIndirectArgs>,
     visible_buffer: wgpu::Buffer,
     visible_capacity: usize,
+    /// Where in `visible_draws` the draws of each layer that has some are
+    layer_ranges: Vec<(u32, Range<u32>)>,
+    /// Scratch space of `cull`: the draws that passed, with their layer
+    passed: Vec<(u32, DrawIndirectArgs)>,
 }
 
 fn size_class(count: u32) -> u32 {
@@ -76,15 +88,15 @@ impl VertexArena {
             free_lists: Vec::new(),
             free_slots: 0,
             chunks: FxHashMap::default(),
+            layer_chunks: [0; MAX_GEOMETRY_LAYERS as usize],
             draws: Vec::new(),
             draw_owners: Vec::new(),
             draw_bounds: Vec::new(),
-            draw_buffer: create_draw_buffer(device, INITIAL_DRAW_CAPACITY),
-            draw_capacity: INITIAL_DRAW_CAPACITY,
-            draws_dirty: false,
             visible_draws: Vec::new(),
             visible_buffer: create_draw_buffer(device, INITIAL_DRAW_CAPACITY),
             visible_capacity: INITIAL_DRAW_CAPACITY,
+            layer_ranges: Vec::new(),
+            passed: Vec::new(),
         }
     }
 
@@ -92,27 +104,79 @@ impl VertexArena {
         &self.vertex_buffer
     }
 
-    pub fn draw_buffer(&self) -> &wgpu::Buffer {
-        &self.draw_buffer
-    }
-
-    pub fn draw_count(&self) -> u32 {
-        self.draws.len() as u32
+    /// Chunks in the layers of `layers`, a mask with a bit per layer.
+    pub fn chunk_count(&self, layers: u64) -> u32 {
+        self.layer_chunks
+            .iter()
+            .enumerate()
+            .filter(|&(layer, _)| layers >> layer & 1 != 0)
+            .map(|(_, count)| count)
+            .sum()
     }
 
     pub fn visible_buffer(&self) -> &wgpu::Buffer {
         &self.visible_buffer
     }
 
-    pub fn cull(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frustum: &Frustum) -> u32 {
+    /// The draws `cull` picked, as ranges of draws in `visible_buffer`, one
+    /// per layer that has some, in layer order.
+    pub fn layer_ranges(&self) -> &[(u32, Range<u32>)] {
+        &self.layer_ranges
+    }
+
+    /// Picks the chunks to draw into `visible_buffer`: those of the layers in
+    /// `layers` (a mask with a bit per layer) that touch `frustum`, or all of
+    /// them without one. Returns how many.
+    pub fn cull(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        frustum: Option<&Frustum>,
+        layers: u64,
+    ) -> u32 {
+        self.passed.clear();
+        let mut counts = [0u32; MAX_GEOMETRY_LAYERS as usize];
+        for ((draw, bounds), &(layer, _)) in self
+            .draws
+            .iter()
+            .zip(&self.draw_bounds)
+            .zip(&self.draw_owners)
+        {
+            if layers >> layer & 1 != 0
+                && frustum.is_none_or(|frustum| frustum.intersects_box(bounds.min, bounds.max))
+            {
+                counts[layer as usize] += 1;
+                self.passed.push((layer, *draw));
+            }
+        }
+
+        // Counting sort by layer
+        self.layer_ranges.clear();
+        let mut starts = [0u32; MAX_GEOMETRY_LAYERS as usize];
+        let mut total = 0;
+        for (layer, &count) in counts.iter().enumerate() {
+            starts[layer] = total;
+            if count > 0 {
+                self.layer_ranges.push((layer as u32, total..total + count));
+            }
+            total += count;
+        }
         self.visible_draws.clear();
-        self.visible_draws.extend(
-            self.draws
-                .iter()
-                .zip(&self.draw_bounds)
-                .filter(|(_, bounds)| frustum.intersects_box(bounds.min, bounds.max))
-                .map(|(draw, _)| *draw),
+        self.visible_draws.resize(
+            total as usize,
+            DrawIndirectArgs {
+                vertex_count: 0,
+                instance_count: 0,
+                first_vertex: 0,
+                first_instance: 0,
+            },
         );
+        for &(layer, draw) in &self.passed {
+            let next = &mut starts[layer as usize];
+            self.visible_draws[*next as usize] = draw;
+            *next += 1;
+        }
+
         if self.visible_draws.len() > self.visible_capacity {
             self.visible_capacity = self.visible_draws.len().next_power_of_two();
             self.visible_buffer = create_draw_buffer(device, self.visible_capacity);
@@ -122,23 +186,29 @@ impl VertexArena {
             0,
             bytemuck::cast_slice(&self.visible_draws),
         );
-        self.visible_draws.len() as u32
+        total
     }
 
     pub fn set_chunk(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
+        layer: u32,
         index: DiscretePoint,
         vertices: &[Vertex],
     ) {
+        assert!(
+            layer < MAX_GEOMETRY_LAYERS,
+            "layer {layer} is not below {MAX_GEOMETRY_LAYERS}"
+        );
+        let key = (layer, index);
         if vertices.is_empty() {
-            self.remove_chunk(index);
+            self.remove_chunk(layer, index);
             return;
         }
         let count = vertices.len() as u32;
         let bounds = Bounds::of(vertices);
-        if let Some(alloc) = self.chunks.get_mut(&index)
+        if let Some(alloc) = self.chunks.get_mut(&key)
             && count <= alloc.capacity
         {
             alloc.count = count;
@@ -149,10 +219,9 @@ impl VertexArena {
             );
             self.draws[alloc.draw_slot].vertex_count = count;
             self.draw_bounds[alloc.draw_slot] = bounds;
-            self.draws_dirty = true;
             return;
         }
-        if let Some(alloc) = self.chunks.get(&index) {
+        if let Some(alloc) = self.chunks.get(&key) {
             self.release(alloc.offset, alloc.capacity);
         }
         let capacity = size_class(count);
@@ -169,7 +238,7 @@ impl VertexArena {
             first_vertex: offset,
             first_instance: 0,
         };
-        match self.chunks.get_mut(&index) {
+        match self.chunks.get_mut(&key) {
             Some(alloc) => {
                 alloc.offset = offset;
                 alloc.capacity = capacity;
@@ -179,7 +248,7 @@ impl VertexArena {
             }
             None => {
                 self.chunks.insert(
-                    index,
+                    key,
                     ChunkAlloc {
                         offset,
                         capacity,
@@ -187,18 +256,19 @@ impl VertexArena {
                         draw_slot: self.draws.len(),
                     },
                 );
+                self.layer_chunks[layer as usize] += 1;
                 self.draws.push(args);
-                self.draw_owners.push(index);
+                self.draw_owners.push(key);
                 self.draw_bounds.push(bounds);
             }
         }
-        self.draws_dirty = true;
     }
 
-    pub fn remove_chunk(&mut self, index: DiscretePoint) {
-        let Some(alloc) = self.chunks.remove(&index) else {
+    pub fn remove_chunk(&mut self, layer: u32, index: DiscretePoint) {
+        let Some(alloc) = self.chunks.remove(&(layer, index)) else {
             return;
         };
+        self.layer_chunks[layer as usize] -= 1;
         self.release(alloc.offset, alloc.capacity);
         self.draws.swap_remove(alloc.draw_slot);
         self.draw_owners.swap_remove(alloc.draw_slot);
@@ -209,22 +279,34 @@ impl VertexArena {
                 .expect("Draw owner without allocation")
                 .draw_slot = alloc.draw_slot;
         }
-        self.draws_dirty = true;
     }
 
+    /// Removes every chunk of `layer`.
+    pub fn clear_layer(&mut self, layer: u32) {
+        assert!(
+            layer < MAX_GEOMETRY_LAYERS,
+            "layer {layer} is not below {MAX_GEOMETRY_LAYERS}"
+        );
+        if self.layer_chunks[layer as usize] == 0 {
+            return;
+        }
+        let indices: Vec<DiscretePoint> = self
+            .chunks
+            .keys()
+            .filter(|(chunk_layer, _)| *chunk_layer == layer)
+            .map(|&(_, index)| index)
+            .collect();
+        for index in indices {
+            self.remove_chunk(layer, index);
+        }
+    }
+
+    /// Call after a batch of `set_chunk`s and `remove_chunk`s: gives back the
+    /// space of removed chunks once there is a lot of it.
     pub fn finish_update(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         if self.free_slots > self.high_water / 2 {
             self.compact(device, queue);
         }
-        if !self.draws_dirty {
-            return;
-        }
-        if self.draws.len() > self.draw_capacity {
-            self.draw_capacity = self.draws.len().next_power_of_two();
-            self.draw_buffer = create_draw_buffer(device, self.draw_capacity);
-        }
-        queue.write_buffer(&self.draw_buffer, 0, bytemuck::cast_slice(&self.draws));
-        self.draws_dirty = false;
     }
 
     fn allocate(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, capacity: u32) -> u32 {
@@ -301,7 +383,6 @@ impl VertexArena {
         self.high_water = high_water;
         self.free_lists.clear();
         self.free_slots = 0;
-        self.draws_dirty = true;
     }
 }
 
@@ -320,19 +401,25 @@ mod tests {
         }
     }
 
-    fn vertices(chunk: i32, version: u32, triangles: usize) -> Vec<Vertex> {
+    fn vertices(layer: u32, chunk: i32, version: u32, triangles: usize) -> Vec<Vertex> {
         (0..triangles * 3)
             .map(|i| Vertex {
-                position: [chunk as f32, version as f32, i as f32],
+                position: [
+                    chunk as f32,
+                    version as f32,
+                    i as f32 + 1000.0 * layer as f32,
+                ],
                 normal: [0.0, 1.0, 0.0],
             })
             .collect()
     }
 
+    const ALL_LAYERS: u64 = u64::MAX;
+
     struct Harness {
         gpu: TestGpu,
         arena: VertexArena,
-        expected: HashMap<DiscretePoint, Vec<Vertex>>,
+        expected: HashMap<ChunkKey, Vec<Vertex>>,
     }
 
     impl Harness {
@@ -347,61 +434,96 @@ mod tests {
         }
 
         fn set(&mut self, chunk: i32, version: u32, triangles: usize) {
-            let data = vertices(chunk, version, triangles);
-            self.arena
-                .set_chunk(&self.gpu.device, &self.gpu.queue, index(chunk), &data);
+            self.set_in(0, chunk, version, triangles);
+        }
+
+        fn set_in(&mut self, layer: u32, chunk: i32, version: u32, triangles: usize) {
+            let data = vertices(layer, chunk, version, triangles);
+            self.arena.set_chunk(
+                &self.gpu.device,
+                &self.gpu.queue,
+                layer,
+                index(chunk),
+                &data,
+            );
             if data.is_empty() {
-                self.expected.remove(&index(chunk));
+                self.expected.remove(&(layer, index(chunk)));
             } else {
-                self.expected.insert(index(chunk), data);
+                self.expected.insert((layer, index(chunk)), data);
             }
         }
 
         fn remove(&mut self, chunk: i32) {
-            self.arena.remove_chunk(index(chunk));
-            self.expected.remove(&index(chunk));
+            self.remove_in(0, chunk);
         }
 
-        /// Finishes the update and checks that the indirect draws read from the GPU draw
-        /// exactly the expected chunks: one draw per chunk, covering exactly its vertices,
-        /// with no two draws sharing vertices.
+        fn remove_in(&mut self, layer: u32, chunk: i32) {
+            self.arena.remove_chunk(layer, index(chunk));
+            self.expected.remove(&(layer, index(chunk)));
+        }
+
+        fn clear(&mut self, layer: u32) {
+            self.arena.clear_layer(layer);
+            self.expected.retain(|(owner, _), _| *owner != layer);
+        }
+
+        /// Finishes the update and checks that the indirect draws read from the GPU (all
+        /// the layers, no culling) are exactly the expected chunks: one draw per chunk,
+        /// covering exactly its vertices, with no two draws sharing vertices, and in the
+        /// range of the layer of the chunk.
         #[track_caller]
         fn finish_and_check(&mut self) {
             self.arena.finish_update(&self.gpu.device, &self.gpu.queue);
-            let draw_count = self.arena.draw_count() as usize;
-            assert_eq!(draw_count, self.expected.len());
+            let draw_count = self
+                .arena
+                .cull(&self.gpu.device, &self.gpu.queue, None, ALL_LAYERS);
+            assert_eq!(draw_count as usize, self.expected.len());
+            assert_eq!(self.arena.chunk_count(ALL_LAYERS), draw_count);
 
-            let draw_bytes = self.gpu.read_buffer(self.arena.draw_buffer());
-            let draws: &[DrawIndirectArgs] =
-                bytemuck::cast_slice(&draw_bytes[..draw_count * DRAW_ARGS_STRIDE as usize]);
+            let draw_bytes = self.gpu.read_buffer(self.arena.visible_buffer());
+            let draws: &[DrawIndirectArgs] = bytemuck::cast_slice(
+                &draw_bytes[..draw_count as usize * DRAW_ARGS_STRIDE as usize],
+            );
             let vertex_bytes = self.gpu.read_buffer(self.arena.vertex_buffer());
             let gpu_vertices: &[Vertex] = bytemuck::cast_slice(&vertex_bytes);
 
             let mut used_vertices = HashSet::new();
             let mut matched = HashSet::new();
-            for draw in draws {
-                assert_eq!(draw.instance_count, 1);
-                let first = draw.first_vertex as usize;
-                let count = draw.vertex_count as usize;
-                assert!(
-                    first + count <= gpu_vertices.len(),
-                    "draw reads past vertex buffer"
+            let mut previous_layer = None;
+            for (layer, range) in self.arena.layer_ranges() {
+                assert!(previous_layer < Some(*layer), "layers are not in order");
+                previous_layer = Some(*layer);
+                assert_eq!(
+                    range.len() as u32,
+                    self.arena.chunk_count(1 << layer),
+                    "layer {layer}"
                 );
-                for vertex in first..first + count {
-                    assert!(used_vertices.insert(vertex), "vertex {vertex} drawn twice");
+                for draw in &draws[range.start as usize..range.end as usize] {
+                    assert_eq!(draw.instance_count, 1);
+                    let first = draw.first_vertex as usize;
+                    let count = draw.vertex_count as usize;
+                    assert!(
+                        first + count <= gpu_vertices.len(),
+                        "draw reads past vertex buffer"
+                    );
+                    for vertex in first..first + count {
+                        assert!(used_vertices.insert(vertex), "vertex {vertex} drawn twice");
+                    }
+                    let drawn = &gpu_vertices[first..first + count];
+                    let owner = self
+                        .expected
+                        .iter()
+                        .find(|(_, expected)| {
+                            bytemuck::cast_slice::<Vertex, u8>(expected)
+                                == bytemuck::cast_slice::<Vertex, u8>(drawn)
+                        })
+                        .map(|(key, _)| *key)
+                        .unwrap_or_else(|| panic!("draw {draw:?} does not match any chunk"));
+                    assert_eq!(owner.0, *layer, "chunk {owner:?} drawn in layer {layer}");
+                    assert!(matched.insert(owner), "chunk {owner:?} drawn twice");
                 }
-                let drawn = &gpu_vertices[first..first + count];
-                let owner = self
-                    .expected
-                    .iter()
-                    .find(|(_, expected)| {
-                        bytemuck::cast_slice::<Vertex, u8>(expected)
-                            == bytemuck::cast_slice::<Vertex, u8>(drawn)
-                    })
-                    .map(|(index, _)| *index)
-                    .unwrap_or_else(|| panic!("draw {draw:?} does not match any chunk"));
-                assert!(matched.insert(owner), "chunk {owner:?} drawn twice");
             }
+            assert_eq!(matched.len(), self.expected.len());
         }
     }
 
@@ -409,7 +531,7 @@ mod tests {
     fn new_arena_draws_nothing() {
         let mut harness = Harness::new();
         harness.finish_and_check();
-        assert_eq!(harness.arena.draw_count(), 0);
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 0);
     }
 
     #[test]
@@ -537,6 +659,116 @@ mod tests {
         }
     }
 
+    #[test]
+    fn randomized_operations_on_layers() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move |bound: u64| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state % bound
+        };
+        let mut harness = Harness::new();
+        for round in 0..30 {
+            for _ in 0..next(20) + 1 {
+                let layer = next(5) as u32 * 15;
+                let chunk = next(10) as i32;
+                match next(8) {
+                    0 => harness.remove_in(layer, chunk),
+                    1 => harness.set_in(layer, chunk, round, 0),
+                    2 => harness.clear(layer),
+                    _ => harness.set_in(layer, chunk, round, next(200) as usize + 1),
+                }
+            }
+            harness.finish_and_check();
+        }
+    }
+
+    #[test]
+    fn layers_keep_chunks_of_the_same_index_apart() {
+        let mut harness = Harness::new();
+        harness.set_in(0, 1, 0, 3);
+        harness.set_in(1, 1, 0, 5);
+        harness.set_in(63, 1, 0, 7);
+        harness.finish_and_check();
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 3);
+        assert_eq!(harness.arena.chunk_count(1 << 1), 1);
+        assert_eq!(harness.arena.chunk_count(1 << 0 | 1 << 63), 2);
+        assert_eq!(harness.arena.chunk_count(0), 0);
+
+        // Replacing a chunk of one layer leaves the others
+        harness.set_in(1, 1, 1, 40);
+        harness.finish_and_check();
+        harness.remove_in(0, 1);
+        harness.finish_and_check();
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 2);
+        // Removing a chunk from a layer that does not have it is a no-op
+        harness.remove_in(5, 1);
+        harness.finish_and_check();
+    }
+
+    #[test]
+    fn clearing_a_layer_drops_only_its_chunks() {
+        let mut harness = Harness::new();
+        for layer in 0..4 {
+            for chunk in 0..10 {
+                harness.set_in(layer, chunk, 0, 1 + chunk as usize);
+            }
+        }
+        harness.finish_and_check();
+        harness.clear(2);
+        harness.finish_and_check();
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 30);
+        // Again, and a layer that was never used
+        harness.clear(2);
+        harness.clear(40);
+        harness.finish_and_check();
+        // Its space is free for new chunks
+        harness.set_in(2, 3, 1, 9);
+        harness.clear(0);
+        harness.clear(1);
+        harness.clear(3);
+        harness.finish_and_check();
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 1);
+        harness.clear(2);
+        harness.finish_and_check();
+        assert_eq!(harness.arena.chunk_count(ALL_LAYERS), 0);
+    }
+
+    #[test]
+    fn cull_picks_the_visible_layers_in_layer_order() {
+        let mut harness = Harness::new();
+        for layer in [7, 0, 3] {
+            for chunk in 0..2 {
+                harness.set_in(layer, chunk, 0, 2);
+            }
+        }
+        harness.finish_and_check();
+        let picked = |harness: &mut Harness, layers: u64| {
+            let count = harness
+                .arena
+                .cull(&harness.gpu.device, &harness.gpu.queue, None, layers);
+            (count, harness.arena.layer_ranges().to_vec())
+        };
+        assert_eq!(
+            picked(&mut harness, ALL_LAYERS),
+            (6, vec![(0, 0..2), (3, 2..4), (7, 4..6)])
+        );
+        assert_eq!(
+            picked(&mut harness, 1 << 3 | 1 << 7 | 1 << 9),
+            (4, vec![(3, 0..2), (7, 2..4)])
+        );
+        assert_eq!(picked(&mut harness, 1 << 1), (0, vec![]));
+        assert_eq!(picked(&mut harness, 0), (0, vec![]));
+    }
+
+    #[test]
+    #[should_panic(expected = "layer 64")]
+    fn chunks_of_a_layer_beyond_the_maximum_are_refused() {
+        let mut harness = Harness::new();
+        harness.set_in(MAX_GEOMETRY_LAYERS, 0, 0, 1);
+    }
+
     fn box_vertices(min: [f32; 3], max: [f32; 3], tag: f32) -> Vec<Vertex> {
         (0..24)
             .map(|i| {
@@ -565,7 +797,7 @@ mod tests {
         let frustum = OrbitCamera::default().get_state(1.0).frustum();
         let cull = |arena: &mut VertexArena| {
             arena.finish_update(&gpu.device, &gpu.queue);
-            let count = arena.cull(&gpu.device, &gpu.queue, &frustum) as usize;
+            let count = arena.cull(&gpu.device, &gpu.queue, Some(&frustum), ALL_LAYERS) as usize;
             let draws = gpu.read_buffer(arena.visible_buffer());
             let vertices = gpu.read_buffer(arena.vertex_buffer());
             let vertices: &[Vertex] = bytemuck::cast_slice(&vertices);
@@ -584,7 +816,7 @@ mod tests {
 
         let in_view = box_vertices([-1.0; 3], [1.0; 3], 1.0);
         let set = |arena: &mut VertexArena, chunk, vertices: &[Vertex]| {
-            arena.set_chunk(&gpu.device, &gpu.queue, index(chunk), vertices);
+            arena.set_chunk(&gpu.device, &gpu.queue, 0, index(chunk), vertices);
         };
         set(&mut arena, 1, &in_view);
         set(&mut arena, 2, &box_vertices([50.0; 3], [60.0; 3], 2.0));
@@ -598,7 +830,7 @@ mod tests {
 
         set(&mut arena, 2, &box_vertices([0.0; 3], [0.5; 3], 2.0));
         assert_eq!(cull(&mut arena), [1.0, 2.0, 4.0]);
-        arena.remove_chunk(index(1));
+        arena.remove_chunk(0, index(1));
         assert_eq!(cull(&mut arena), [2.0, 4.0]);
         set(
             &mut arena,
@@ -606,6 +838,6 @@ mod tests {
             &box_vertices([-0.2, -0.2, -3.0], [0.2, 0.2, -2.0], 3.0),
         );
         assert_eq!(cull(&mut arena), [2.0, 3.0, 4.0]);
-        assert_eq!(arena.draw_count(), 3);
+        assert_eq!(arena.chunk_count(ALL_LAYERS), 3);
     }
 }

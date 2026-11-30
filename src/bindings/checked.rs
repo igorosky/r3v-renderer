@@ -14,6 +14,9 @@ use crate::{
     tesselator::{CpuTesselator, CpuTesselatorConfiguration, CpuTesselatorContext, SUBCHUNK_SIZE},
 };
 
+#[cfg(feature = "js")]
+use crate::renderer::MAX_GEOMETRY_LAYERS;
+
 /// Bytes per pixel of a rendered frame.
 const PIXEL_SIZE: usize = 4;
 
@@ -344,6 +347,61 @@ impl CheckedRenderer {
 
     pub(crate) fn update_geometry(&mut self, delta: Vec<TriangleChunk>) {
         self.renderer.update_geometry(delta);
+    }
+
+    /// `layer` as a geometry layer number, which the renderer asserts on.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_layer(layer: u64) -> Result<u32> {
+        if layer < u64::from(MAX_GEOMETRY_LAYERS) {
+            Ok(layer as u32)
+        } else {
+            Err(Error::invalid_argument(format!(
+                "layer must be below {MAX_GEOMETRY_LAYERS}, got {layer}"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_geometry_layer(
+        &mut self,
+        layer: u64,
+        delta: Vec<TriangleChunk>,
+    ) -> Result<()> {
+        self.renderer
+            .update_geometry_layer(Self::check_layer(layer)?, delta);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn clear_geometry_layer(&mut self, layer: u64) -> Result<()> {
+        self.renderer
+            .clear_geometry_layer(Self::check_layer(layer)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_visible(&mut self, layer: u64, visible: bool) -> Result<()> {
+        self.renderer
+            .set_geometry_layer_visible(Self::check_layer(layer)?, visible);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_color(
+        &mut self,
+        layer: u64,
+        color: Option<[f32; 3]>,
+    ) -> Result<()> {
+        let layer = Self::check_layer(layer)?;
+        if let Some(color) = color
+            && !color.iter().all(|channel| (0.0..=1.0).contains(channel))
+        {
+            return Err(Error::invalid_argument(format!(
+                "layer color components must be between 0 and 1, got {color:?}"
+            )));
+        }
+        self.renderer.set_geometry_layer_color(layer, color);
+        Ok(())
     }
 
     #[cfg(feature = "js")]

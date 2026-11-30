@@ -28,6 +28,15 @@ struct Colormap {
 @group(1) @binding(0)
 var<uniform> colormap: Colormap;
 
+// One per geometry layer, bound with a dynamic offset: the flat color of a tinted layer, linear,
+// with 1 in w, or 0 in w for a layer colored by the colormap.
+struct LayerStyle {
+    tint: vec4<f32>,
+};
+
+@group(2) @binding(0)
+var<uniform> layer_style: LayerStyle;
+
 fn sample_colormap(first: u32, x: f32) -> vec3<f32> {
     let position = clamp(x, 0.0, 1.0) * f32(colormap_len - 1u);
     let index = min(u32(position), colormap_len - 2u);
@@ -46,6 +55,9 @@ fn hypsometric_position(height: f32) -> f32 {
 }
 
 fn terrain_color(in: VertexOutput) -> vec3<f32> {
+    if layer_style.tint.w > 0.5 {
+        return layer_style.tint.rgb;
+    }
     if colormap.color_by_height != 0u {
         return sample_colormap(hypsometric_first, hypsometric_position(in.height));
     }

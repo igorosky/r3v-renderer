@@ -387,6 +387,62 @@ impl JsWgpuRenderer {
         })
     }
 
+    /// `Renderer::update_geometry_layer`: like `update_geometry` for geometry
+    /// layer `layer`, which keeps chunks of its own. Layers are numbered 0 to
+    /// 63, `RangeError` beyond (the delta is not taken then).
+    pub fn update_geometry_layer(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        delta: &mut JsGeometryDelta,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        CheckedRenderer::check_layer(layer)?;
+        self.with(|renderer| {
+            renderer.update_geometry_layer(layer, delta.take()?)?;
+            Ok(())
+        })
+    }
+
+    /// `Renderer::clear_geometry_layer`: drops every chunk of layer `layer`.
+    /// Its visibility and color stay. `RangeError` unless it is 0 to 63.
+    pub fn clear_geometry_layer(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        self.with(|renderer| Ok(renderer.clear_geometry_layer(layer)?))
+    }
+
+    /// `Renderer::set_geometry_layer_visible`: shows or hides layer `layer`
+    /// (shown by default). Its chunks are kept and updated while it is hidden.
+    /// `RangeError` unless it is 0 to 63.
+    pub fn set_geometry_layer_visible(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        visible: bool,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        self.with(|renderer| Ok(renderer.set_geometry_layer_visible(layer, visible)?))
+    }
+
+    /// `Renderer::set_geometry_layer_color`: draws layer `layer` in one flat
+    /// sRGB color, still lit, instead of by the colormap; `null` goes back to
+    /// the colormap. `RangeError` unless the layer is 0 to 63 and the color
+    /// components are between 0 and 1.
+    pub fn set_geometry_layer_color(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "[number, number, number] | null")] color: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        let color = if color.is_null() {
+            None
+        } else {
+            Some(vector(&color, &|| "color".to_owned())?)
+        };
+        self.with(|renderer| Ok(renderer.set_geometry_layer_color(layer, color)?))
+    }
+
     /// `WgpuAccelerated::set_environment_visible`: hides or shows the voxel
     /// geometry, which is kept and updated while hidden.
     pub fn set_environment_visible(&self, visible: bool) -> Result<()> {
