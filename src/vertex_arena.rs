@@ -69,6 +69,13 @@ pub(crate) struct VertexArena {
     layer_ranges: Vec<(u32, Range<u32>)>,
     /// Scratch space of `cull`: the draws that passed, with their layer
     passed: Vec<(u32, DrawIndirectArgs)>,
+    /// The layers `visible_buffer` holds all the draws of, when the last `cull`
+    /// was without a frustum and no chunk has changed since: the next one
+    /// without a frustum for the same layers has nothing to redo.
+    unculled_layers: Option<u64>,
+    /// How often `cull` wrote `visible_buffer`
+    #[cfg(test)]
+    cull_uploads: u32,
 }
 
 fn size_class(count: u32) -> u32 {
@@ -97,6 +104,9 @@ impl VertexArena {
             visible_capacity: INITIAL_DRAW_CAPACITY,
             layer_ranges: Vec::new(),
             passed: Vec::new(),
+            unculled_layers: None,
+            #[cfg(test)]
+            cull_uploads: 0,
         }
     }
 
@@ -126,7 +136,10 @@ impl VertexArena {
 
     /// Picks the chunks to draw into `visible_buffer`: those of the layers in
     /// `layers` (a mask with a bit per layer) that touch `frustum`, or all of
-    /// them without one. Returns how many.
+    /// them without one. Returns how many. Without a frustum the draws are
+    /// only picked and uploaded again after a chunk or the layers changed, as
+    /// they are the same every frame otherwise (a culled frame picks anew
+    /// whenever the camera moves).
     pub fn cull(
         &mut self,
         device: &wgpu::Device,
@@ -134,6 +147,14 @@ impl VertexArena {
         frustum: Option<&Frustum>,
         layers: u64,
     ) -> u32 {
+        if frustum.is_none() && self.unculled_layers == Some(layers) {
+            return self.visible_draws.len() as u32;
+        }
+        self.unculled_layers = frustum.is_none().then_some(layers);
+        #[cfg(test)]
+        {
+            self.cull_uploads += 1;
+        }
         self.passed.clear();
         let mut counts = [0u32; MAX_GEOMETRY_LAYERS as usize];
         for ((draw, bounds), &(layer, _)) in self
@@ -206,6 +227,7 @@ impl VertexArena {
             self.remove_chunk(layer, index);
             return;
         }
+        self.unculled_layers = None;
         let count = vertices.len() as u32;
         let bounds = Bounds::of(vertices);
         if let Some(alloc) = self.chunks.get_mut(&key)
@@ -268,6 +290,7 @@ impl VertexArena {
         let Some(alloc) = self.chunks.remove(&(layer, index)) else {
             return;
         };
+        self.unculled_layers = None;
         self.layer_chunks[layer as usize] -= 1;
         self.release(alloc.offset, alloc.capacity);
         self.draws.swap_remove(alloc.draw_slot);
@@ -359,6 +382,7 @@ impl VertexArena {
     }
 
     fn compact(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        self.unculled_layers = None;
         let new_buffer = create_vertex_buffer(device, self.vertex_capacity);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Vertex Arena Compact Encoder"),
@@ -760,6 +784,52 @@ mod tests {
         );
         assert_eq!(picked(&mut harness, 1 << 1), (0, vec![]));
         assert_eq!(picked(&mut harness, 0), (0, vec![]));
+    }
+
+    #[test]
+    fn unculled_draws_are_uploaded_only_when_they_change() {
+        let mut harness = Harness::new();
+        harness.set_in(0, 1, 0, 3);
+        harness.set_in(2, 1, 0, 3);
+        let uploads = |harness: &mut Harness, layers: u64| {
+            let before = harness.arena.cull_uploads;
+            let count = harness
+                .arena
+                .cull(&harness.gpu.device, &harness.gpu.queue, None, layers);
+            (count, harness.arena.cull_uploads - before)
+        };
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (2, 1));
+        // Nothing changed: nothing to redo, the picked draws are still there
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (2, 0));
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (2, 0));
+        assert_eq!(harness.arena.layer_ranges().len(), 2);
+        // Other layers, a changed chunk, a removed chunk, a clear
+        assert_eq!(uploads(&mut harness, 1), (1, 1));
+        assert_eq!(uploads(&mut harness, 1), (1, 0));
+        harness.set_in(2, 1, 1, 9);
+        assert_eq!(uploads(&mut harness, 1), (1, 1));
+        harness.set_in(0, 1, 2, 9);
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (2, 1));
+        harness.remove_in(2, 1);
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (1, 1));
+        harness.clear(0);
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (0, 1));
+        // A culled pick replaces the list, so the next unculled one picks again
+        harness.set_in(0, 1, 3, 3);
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (1, 1));
+        let frustum = {
+            use crate::{Camera, camera::OrbitCamera};
+            OrbitCamera::default().get_state(1.0).frustum()
+        };
+        harness.arena.cull(
+            &harness.gpu.device,
+            &harness.gpu.queue,
+            Some(&frustum),
+            ALL_LAYERS,
+        );
+        assert_eq!(uploads(&mut harness, ALL_LAYERS), (1, 1));
+        // The draws stay right after all of it
+        harness.finish_and_check();
     }
 
     #[test]

@@ -2020,6 +2020,53 @@ mod tests {
         );
     }
 
+    /// Tinting a layer is a queue write of its own: the staging copy of each
+    /// one has to be freed without a frame, like those of geometry.
+    #[test]
+    fn layer_tints_without_frames_do_not_pile_up() {
+        use super::{MAX_GEOMETRY_LAYERS, WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the tint of a layer
+        const BYTES_PER_CALL: isize = std::mem::size_of::<[f32; 4]>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.set_geometry_layer_color(0, Some([1.0, 0.0, 0.0]));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            let layer = call % MAX_GEOMETRY_LAYERS;
+            let tint = (call % 2 == 0).then_some([0.25, 0.5, call as f32 / CALLS as f32]);
+            renderer.set_geometry_layer_color(layer, tint);
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} tints without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
     #[test]
     #[should_panic(expected = "layer")]
     fn layers_are_numbered_below_the_maximum() {
