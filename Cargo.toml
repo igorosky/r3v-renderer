@@ -2,6 +2,8 @@
 name = "r3v-renderer"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+authors = ["Igor Zaworski", "Mariusz Rychlicki", "Daria Siewiera"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]
