@@ -1,3 +1,5 @@
+//! Reading STL meshes.
+
 use std::{
     io::{Read, Seek},
     path::Path,
@@ -5,6 +7,12 @@ use std::{
 
 use crate::{geometry, mesh::Mesh};
 
+/// Reads a binary or ASCII STL file. Triangles wound against their normal are
+/// turned around.
+///
+/// # Errors
+///
+/// When the file can not be read or is not a valid STL.
 pub fn read_file(path: &Path) -> Result<Mesh, String> {
     let file = std::fs::File::open(path)
         .map_err(|err| format!("Failed to read STL '{}': {err}", path.display()))?;
@@ -14,6 +22,10 @@ pub fn read_file(path: &Path) -> Result<Mesh, String> {
 
 /// [`read_file`] for the contents of a file, e.g. where there is no file
 /// system.
+///
+/// # Errors
+///
+/// When the contents are not a valid STL.
 pub fn read_bytes(bytes: &[u8]) -> Result<Mesh, String> {
     read(&mut std::io::Cursor::new(bytes))
         .map_err(|err| format!("stl_io failed to parse STL: {err}"))

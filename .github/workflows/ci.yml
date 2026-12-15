@@ -24,6 +24,30 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all --check
 
+  package:
+    name: docs + package
+    runs-on: ubuntu-24.04
+    env:
+      RUSTDOCFLAGS: -D warnings
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/master' }}
+      - run: cargo doc --locked --no-deps --lib
+      # What cargo publish would upload, built on its own
+      - run: cargo package --locked
+
+  msrv:
+    name: minimum Rust version
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      # rust-version in Cargo.toml
+      - uses: dtolnay/rust-toolchain@1.90.0
+      - run: cargo check --locked --lib --features multi-threaded
+
   test:
     name: clippy + tests (${{ matrix.group }})
     runs-on: ubuntu-24.04

@@ -10,7 +10,9 @@ use crate::{geometry::RealTwist, robot::compose_twists, wgpu_utils::srgb_to_line
 
 /// A flat grid on the ground: the renderer's world is Y-up.
 pub const DEFAULT_GRID_SIZE: [f32; 3] = [10.0, 0.0, 10.0];
+/// Cells with edges of length 1
 pub const DEFAULT_GRID_RESOLUTION: [f32; 3] = [1.0; 3];
+/// Gray
 pub const DEFAULT_GRID_COLOR: [f32; 3] = [0.5; 3];
 /// Most lines one grid can have.
 pub const MAX_GRID_LINES: u64 = 1 << 20;
@@ -35,9 +37,11 @@ pub struct GridDescription {
     /// The frame `pose` is relative to, `None` for the world. The grid is
     /// drawn only while the renderer knows the frame's transform.
     pub frame: Option<String>,
+    /// Center and orientation of the grid in its frame
     pub pose: RealTwist,
 }
 
+/// A gray 10 x 10 plane on the ground of the world, with cells of size 1.
 impl Default for GridDescription {
     fn default() -> Self {
         Self {

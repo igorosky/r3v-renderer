@@ -2,8 +2,15 @@
 name = "r3v-renderer"
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
+rust-version = "1.90"
+description = "Headless GPU renderer for voxel maps and URDF robots"
+# Apache-2.0 is the turbo colormap (src/turbo_colormap.rs)
+license = "MIT AND Apache-2.0"
 authors = ["Igor Zaworski", "Mariusz Rychlicki", "Daria Siewiera"]
+repository = "https://github.com/igorosky/r3v-renderer"
+keywords = ["voxel", "renderer", "wgpu", "urdf", "robotics"]
+categories = ["rendering", "visualization", "science::robotics", "wasm"]
+exclude = ["/.github", "/*.sh"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]

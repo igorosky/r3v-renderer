@@ -1,101 +1,206 @@
+//! Reading URDF robot descriptions.
+//!
+//! ```
+//! use r3v_renderer::urdf::{self, UrdfGeometry};
+//!
+//! let robot = urdf::read_str(
+//!     r#"<robot name="ball">
+//!         <link name="base">
+//!             <visual><geometry><sphere radius="0.5"/></geometry></visual>
+//!         </link>
+//!     </robot>"#,
+//! )?;
+//! assert_eq!(robot.links[0].visuals[0].geometry, UrdfGeometry::Sphere { radius: 0.5 });
+//! # Ok::<(), String>(())
+//! ```
+
 use std::fs;
 use std::path::Path;
 
+/// Three numbers: a position, a size, a scale or angles.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Vector3 {
+    /// X component
     pub x: f32,
+    /// Y component
     pub y: f32,
+    /// Z component
     pub z: f32,
 }
 
+/// A pose relative to the parent: a rotation followed by a translation.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UrdfOrigin {
+    /// Translation in meters
     pub xyz: Vector3,
+    /// Roll, pitch and yaw in radians
     pub rpy: Vector3,
 }
 
+/// A mesh file. It is not read here, see [`mesh::read_file`](crate::mesh::read_file).
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfMesh {
+    /// Path or URL of the file, see [`read_file`] for how it is resolved
     pub filename: String,
+    /// Scale along each axis, to be applied to the mesh by the caller
     pub scale: Option<Vector3>,
 }
 
+/// Shape of a visual. [`shapes::tessellate`](crate::shapes::tessellate) makes
+/// triangles of all but meshes.
 #[derive(Debug, Clone, PartialEq)]
 pub enum UrdfGeometry {
+    /// A mesh file
     Mesh(UrdfMesh),
-    Box { size: Vector3 },
-    Sphere { radius: f32 },
-    Cylinder { radius: f32, length: f32 },
-    Capsule { radius: f32, length: f32 },
+    /// A box centered on the origin
+    Box {
+        /// Edge lengths along x, y and z
+        size: Vector3,
+    },
+    /// A sphere centered on the origin
+    Sphere {
+        /// Radius
+        radius: f32,
+    },
+    /// A cylinder centered on the origin, with its axis along Z
+    Cylinder {
+        /// Radius
+        radius: f32,
+        /// Height
+        length: f32,
+    },
+    /// A cylinder with a half sphere on each end, centered on the origin, with
+    /// its axis along Z
+    Capsule {
+        /// Radius of the cylinder and of the half spheres
+        radius: f32,
+        /// Height of the cylinder, without the half spheres
+        length: f32,
+    },
 }
 
+/// A color.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfColor {
+    /// Red, green, blue and alpha, each in 0..1
     pub rgba: [f32; 4],
 }
 
+/// Look of a visual. A material that only names another one of the robot has
+/// its color and texture filled in.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfMaterial {
+    /// Name, `None` when it is empty
     pub name: Option<String>,
+    /// Color
     pub color: Option<UrdfColor>,
+    /// Path or URL of the texture file, resolved like a mesh
     pub texture: Option<String>,
 }
 
+/// A part of a link to draw.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfVisual {
+    /// Name
     pub name: Option<String>,
+    /// Pose in the frame of the link
     pub origin: UrdfOrigin,
+    /// Shape
     pub geometry: UrdfGeometry,
+    /// Look
     pub material: Option<UrdfMaterial>,
 }
 
+/// A rigid part of the robot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfLink {
+    /// Name, joints refer to it
     pub name: String,
+    /// What the link looks like
     pub visuals: Vec<UrdfVisual>,
 }
 
+/// Limits of a joint, in radians, or in meters for prismatic ones.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct UrdfJointLimit {
+    /// Lowest position
     pub lower: f32,
+    /// Highest position
     pub upper: f32,
+    /// Largest force or torque
     pub effort: f32,
+    /// Largest velocity
     pub velocity: f32,
+    /// Largest acceleration
     pub acceleration: f32,
+    /// Largest deceleration
     pub deceleration: f32,
+    /// Largest jerk
     pub jerk: f32,
 }
 
+/// How a joint moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum UrdfJointType {
+    /// Turns around its axis, within limits
     Revolute,
+    /// Turns around its axis without limits
     Continuous,
+    /// Slides along its axis
     Prismatic,
+    /// Does not move
     Fixed,
+    /// Moves freely in all directions
     Floating,
+    /// Moves in a plane perpendicular to its axis
     Planar,
+    /// Turns in all directions
     Spherical,
 }
 
+/// A connection between two links.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfJoint {
+    /// Name, joint positions refer to it
     pub name: String,
+    /// How it moves
     pub joint_type: UrdfJointType,
+    /// Name of the parent link
     pub parent: String,
+    /// Name of the link it moves
     pub child: String,
+    /// Pose of the child in the frame of the parent, with the joint at 0
     pub origin: UrdfOrigin,
+    /// Axis in the frame of the joint, does not have to be normalized
     pub axis: Vector3,
+    /// Limits, `None` when the file has none
     pub limit: Option<UrdfJointLimit>,
 }
 
+/// A robot as described by a URDF file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UrdfRobot {
+    /// Name of the robot
     pub name: String,
+    /// Links, in the order of the file
     pub links: Vec<UrdfLink>,
+    /// Joints, in the order of the file
     pub joints: Vec<UrdfJoint>,
+    /// Materials defined for the whole robot
     pub materials: Vec<UrdfMaterial>,
 }
 
+/// Reads a URDF file.
+///
+/// Paths of meshes and textures are resolved: relative ones against the
+/// directory of the file, and `package://name/path` against the closest
+/// directory called `name` above the file. When there is none, and for
+/// `file://`, `http://` and `https://` URLs, they are left as they are.
+///
+/// # Errors
+///
+/// When the file can not be read or is not a valid URDF. Xacro has to be
+/// expanded first.
 pub fn read_file(path: &Path) -> Result<UrdfRobot, String> {
     let path = path
         .canonicalize()
@@ -106,6 +211,11 @@ pub fn read_file(path: &Path) -> Result<UrdfRobot, String> {
     read_str_with_base_dir(&contents, Some(base_dir))
 }
 
+/// [`read_file`] for the contents of a file. Paths are left as they are.
+///
+/// # Errors
+///
+/// When `xml` is not a valid URDF.
 pub fn read_str(xml: &str) -> Result<UrdfRobot, String> {
     read_str_with_base_dir(xml, None)
 }

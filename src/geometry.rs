@@ -1,20 +1,35 @@
+//! Voxels, points, triangles and poses shared by the other modules.
+
 use std::ops::{Add, Index, IndexMut, Mul, Sub};
 
 use cgmath::num_traits;
 
+/// A block of 4x4x2 voxels with its occupancy, as r3v-voxelizer's `add_points`
+/// returns it with `compress` on.
+///
+/// The fields `x`, `y` and `z` are the first voxel of the block: `x` and `y`
+/// are multiples of 4, `z` of 2.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct PointI {
+    /// X coordinate in voxels
     pub x: i32,
+    /// Y coordinate in voxels
     pub y: i32,
+    /// Z coordinate in voxels
     pub z: i32,
+    /// Occupancy mask, see [`PointI::voxel_bit`]. 0 is an empty block and
+    /// `u32::MAX` a full one.
     pub i: u32,
 }
 
 impl PointI {
+    /// Number of the mask bit of the voxel at `local` in the block:
+    /// `x + 4 * y + 16 * z`, with `x` and `y` below 4 and `z` below 2.
     pub const fn voxel_bit(local: Point<usize>) -> u32 {
         (local.x | local.y << 2 | local.z << 4) as u32
     }
 
+    /// Voxel of the mask bit number `bit`, the inverse of [`PointI::voxel_bit`].
     pub const fn voxel_local(bit: u32) -> Point<usize> {
         let bit = bit as usize;
         Point {
@@ -48,7 +63,9 @@ pub const VOXEL_GROUP_PAGES: usize = 1 << (3 * VOXEL_GROUP_EDGE_BITS);
 /// set when voxel (x, y, z) of the page is constructed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VoxelGroup {
+    /// Key of the group
     pub point: PointI,
+    /// Occupancy of the pages of the group
     pub values: Box<[u64; VOXEL_GROUP_PAGES]>,
 }
 
@@ -76,16 +93,6 @@ mod zorder_mod {
         result
     }
 
-    const fn spread_table(shift: u32) -> [u16; 16] {
-        let mut table = [0; 16];
-        let mut v = 0;
-        while v < 16 {
-            table[v] = spread(v as u16) << shift;
-            v += 1;
-        }
-        table
-    }
-
     /// Inverse of [`spread`], indexed by the bits of one axis
     /// (`index & AXIS_MASK`). Only 16 entries are used.
     const fn compact_table() -> [u8; AXIS_MASK + 1] {
@@ -98,9 +105,6 @@ mod zorder_mod {
         table
     }
 
-    static SPREAD_X: [u16; 16] = spread_table(0);
-    static SPREAD_Y: [u16; 16] = spread_table(1);
-    static SPREAD_Z: [u16; 16] = spread_table(2);
     static COMPACT: [u8; AXIS_MASK + 1] = compact_table();
 
     /// Z-order (Morton) index of 3 coordinates of up to 4 bits each: x in bit
@@ -127,17 +131,6 @@ mod zorder_mod {
                 COMPACT[(index >> 2) & AXIS_MASK] as u16,
             ]
         }
-        /// Z-order index of coordinates below 16.
-        #[inline]
-        pub fn index_of(&self, [x, y, z]: [u16; 3]) -> u64 {
-            debug_assert!(
-                x < 16 && y < 16 && z < 16,
-                "z-order coordinates {x}, {y}, {z} have more than 4 bits"
-            );
-            (SPREAD_X[(x & 15) as usize]
-                | SPREAD_Y[(y & 15) as usize]
-                | SPREAD_Z[(z & 15) as usize]) as u64
-        }
     }
 
     #[cfg(test)]
@@ -155,32 +148,26 @@ mod zorder_mod {
         }
 
         #[test]
-        fn zorder_matches_reference_on_every_input() {
+        fn zorder_matches_reference_on_every_index() {
             let zorder = ZOrder::default();
-            for x in 0..16 {
-                for y in 0..16 {
-                    for z in 0..16 {
-                        let index = zorder.index_of([x, y, z]);
-                        assert_eq!(index, reference([x, y, z]), "index_of {x} {y} {z}");
-                        assert_eq!(zorder.coord_of(index), [x, y, z], "coord_of {index}");
-                    }
-                }
+            for index in 0..4096 {
+                assert_eq!(reference(zorder.coord_of(index)), index);
             }
         }
 
         #[test]
         fn zorder_axis_order() {
             let zorder = ZOrder::default();
-            assert_eq!(zorder.index_of([1, 0, 0]), 1);
-            assert_eq!(zorder.index_of([0, 1, 0]), 2);
-            assert_eq!(zorder.index_of([0, 0, 1]), 4);
-            assert_eq!(zorder.index_of([2, 0, 0]), 8);
-            assert_eq!(zorder.index_of([15, 15, 15]), 4095);
+            assert_eq!(zorder.coord_of(1), [1, 0, 0]);
+            assert_eq!(zorder.coord_of(2), [0, 1, 0]);
+            assert_eq!(zorder.coord_of(4), [0, 0, 1]);
+            assert_eq!(zorder.coord_of(8), [2, 0, 0]);
             assert_eq!(zorder.coord_of(63), [3, 3, 3]);
+            assert_eq!(zorder.coord_of(4095), [15, 15, 15]);
         }
     }
 }
-pub use zorder_mod::ZOrder;
+pub(crate) use zorder_mod::ZOrder;
 
 /// [`VoxelGroup::blocks`] of the group with key `key` and words `values`.
 pub(crate) fn group_blocks<'a>(
@@ -211,20 +198,29 @@ pub(crate) fn group_blocks<'a>(
         })
 }
 
+/// Coordinate in voxels
 pub type DiscreteUnit = i32;
+/// Coordinate in world units
 pub type RealUnit = f32;
 
+/// An axis of the coordinate system.
 #[repr(usize)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Axis {
+    /// The X axis
     X = 0,
+    /// The Y axis
     Y = 1,
+    /// The Z axis
     Z = 2,
 }
 
 impl Axis {
+    /// Every axis
     pub const ALL: [Axis; 3] = [Axis::X, Axis::Y, Axis::Z];
 
+    /// The other two axes, in the order in which their cross product points along
+    /// this one.
     pub const fn plane(self) -> (Axis, Axis) {
         match self {
             Axis::X => (Axis::Y, Axis::Z),
@@ -234,13 +230,17 @@ impl Axis {
     }
 }
 
+/// Direction a face of a voxel points in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoxelNormal {
+    /// Along the axis
     Positive(Axis),
+    /// Against the axis
     Negative(Axis),
 }
 
 impl VoxelNormal {
+    /// Every direction
     pub const ALL: [VoxelNormal; 6] = [
         VoxelNormal::Positive(Axis::X),
         VoxelNormal::Negative(Axis::X),
@@ -250,21 +250,27 @@ impl VoxelNormal {
         VoxelNormal::Negative(Axis::Z),
     ];
 
+    /// The axis the direction is parallel to.
     pub const fn axis(self) -> Axis {
         match self {
             VoxelNormal::Positive(axis) | VoxelNormal::Negative(axis) => axis,
         }
     }
 
+    /// Whether the direction is along its axis rather than against it.
     pub const fn is_positive(self) -> bool {
         matches!(self, VoxelNormal::Positive(_))
     }
 }
 
+/// A point in 3D.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, bytemuck::Zeroable)]
 pub struct Point<T> {
+    /// X component
     pub x: T,
+    /// Y component
     pub y: T,
+    /// Z component
     pub z: T,
 }
 
@@ -279,6 +285,7 @@ impl<T> From<Vector3D<T>> for Point<T> {
 }
 
 impl<T> Point<T> {
+    /// The coordinates as `[x, y, z]`.
     pub fn to_array(&self) -> [T; 3]
     where
         T: Copy,
@@ -286,6 +293,7 @@ impl<T> Point<T> {
         [self.x, self.y, self.z]
     }
 
+    /// A point from `[x, y, z]`.
     pub fn from_array(arr: [T; 3]) -> Self
     where
         T: Copy,
@@ -297,6 +305,7 @@ impl<T> Point<T> {
         }
     }
 
+    /// A point whose coordinate along each axis is what `f` returns for it.
     pub fn from_fn(mut f: impl FnMut(Axis) -> T) -> Self {
         Self {
             x: f(Axis::X),
@@ -305,6 +314,7 @@ impl<T> Point<T> {
         }
     }
 
+    /// Applies `f` to each coordinate.
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Point<U> {
         Point {
             x: f(self.x),
@@ -332,6 +342,7 @@ where
 macro_rules! impl_axis_access {
     ($($type:ident),*) => {$(
         impl<T: Copy> $type<T> {
+            /// The component along `axis`.
             pub const fn get(&self, axis: Axis) -> T {
                 match axis {
                     Axis::X => self.x,
@@ -367,23 +378,33 @@ macro_rules! impl_axis_access {
 
 impl_axis_access!(Point, Vector3D);
 
+/// A point in voxels
 pub type DiscretePoint = Point<DiscreteUnit>;
+/// A point in world units
 pub type RealPoint = Point<RealUnit>;
 
+/// Order of the corners of a triangle, as seen by the viewer.
 pub enum Winding {
+    /// Clockwise
     Clockwise,
+    /// Counter clockwise
     CounterClockwise,
 }
 
+/// A triangle given by its corners.
 #[repr(C)]
 #[derive(Copy, Clone, Debug)]
 pub struct Triangle<T> {
+    /// First corner
     pub v0: [T; 3],
+    /// Second corner
     pub v1: [T; 3],
+    /// Third corner
     pub v2: [T; 3],
 }
 
 impl<T> Triangle<T> {
+    /// Applies `f` to each coordinate of each corner.
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Triangle<U> {
         Triangle {
             v0: self.v0.map(&mut f),
@@ -392,6 +413,7 @@ impl<T> Triangle<T> {
         }
     }
 
+    /// The same triangle facing the other way.
     pub fn reverse(self) -> Self {
         Self {
             v0: self.v0,
@@ -400,6 +422,8 @@ impl<T> Triangle<T> {
         }
     }
 
+    /// The triangle, reversed if needed, so that its corners go in the order
+    /// `winding` seen from the side `normal` points to.
     pub fn with_winding(&self, winding: Winding, normal: Vector3D<T>) -> Self
     where
         T: Copy + PartialOrd + num_traits::Zero + Sub<Output = T> + Mul<Output = T>,
@@ -422,10 +446,14 @@ impl<T> Triangle<T> {
     }
 }
 
+/// A triangle in voxels
 pub type DiscreteTriangle = Triangle<DiscreteUnit>;
+/// A triangle in world units
 pub type RealTriangle = Triangle<RealUnit>;
 
 impl RealTriangle {
+    /// Unit normal, pointing to the side the corners go counter clockwise on. Zero
+    /// for a triangle without an area.
     pub fn normal(&self) -> Vector3D<f32> {
         let v0: Vector3D<f32> = self.v0.into();
         let v1: Vector3D<f32> = self.v1.into();
@@ -442,21 +470,28 @@ impl RealTriangle {
         }
     }
 
+    /// The corners as vertices with the normal of the triangle.
     pub fn to_vertices(&self) -> [Vertex; 3] {
         let normal = self.normal();
         [self.v0, self.v1, self.v2].map(|position| Vertex::from(position).with_normal(normal))
     }
 }
 
+/// A flat quadrilateral given by its corners in order.
 #[derive(Copy, Clone, Debug)]
 pub struct Quad<T> {
+    /// First corner
     pub v0: [T; 3],
+    /// Second corner
     pub v1: [T; 3],
+    /// Third corner
     pub v2: [T; 3],
+    /// Fourth corner
     pub v3: [T; 3],
 }
 
 impl<T> Quad<T> {
+    /// Applies `f` to each coordinate of each corner.
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Quad<U> {
         Quad {
             v0: self.v0.map(&mut f),
@@ -479,10 +514,17 @@ where
     }
 }
 
+/// A quad in voxels
 pub type DiscreteQuad = Quad<DiscreteUnit>;
+/// A quad in world units
 pub type RealQuad = Quad<RealUnit>;
 
 impl DiscreteQuad {
+    /// Faces looking towards `normal` of a flat rectangle of voxels, as one quad
+    /// with the corners counter clockwise seen from the outside.
+    ///
+    /// The rectangle is one voxel thick and starts at the voxel `origin`. It has
+    /// `size.x` and `size.y` voxels along the two axes of [`Axis::plane`].
     pub fn voxel_face(
         normal: VoxelNormal,
         origin: DiscretePoint,
@@ -515,12 +557,14 @@ impl DiscreteQuad {
         }
     }
 
+    /// The quad in world units, for voxels with edges of length `voxel_size`.
     pub fn to_real(&self, voxel_size: RealUnit) -> RealQuad {
         self.map(|v| v as RealUnit * voxel_size)
     }
 }
 
 impl RealQuad {
+    /// Unit normal, pointing to the side the corners go counter clockwise on.
     pub fn normal(&self) -> Vector3D<f32> {
         Triangle {
             v0: self.v0,
@@ -530,6 +574,7 @@ impl RealQuad {
         .normal()
     }
 
+    /// The quad split into two triangles facing the same way.
     pub fn triangles(&self) -> [RealTriangle; 2] {
         [
             Triangle {
@@ -546,13 +591,17 @@ impl RealQuad {
     }
 }
 
+/// A vector in 2D.
 #[derive(Debug, Clone, Copy)]
 pub struct Vector2D<T> {
+    /// X component
     pub x: T,
+    /// Y component
     pub y: T,
 }
 
 impl<T> Vector2D<T> {
+    /// Applies `f` to each component.
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Vector2D<U> {
         Vector2D {
             x: f(self.x),
@@ -561,15 +610,20 @@ impl<T> Vector2D<T> {
     }
 }
 
+/// A vector in 3D.
 #[repr(C)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, bytemuck::Zeroable)]
 pub struct Vector3D<T> {
+    /// X component
     pub x: T,
+    /// Y component
     pub y: T,
+    /// Z component
     pub z: T,
 }
 
 impl<T> Vector3D<T> {
+    /// Cross product.
     #[inline]
     pub fn cross(self, rhs: Self) -> Self
     where
@@ -582,6 +636,7 @@ impl<T> Vector3D<T> {
         }
     }
 
+    /// Dot product.
     #[inline]
     pub fn dot(self, rhs: Self) -> T
     where
@@ -590,6 +645,7 @@ impl<T> Vector3D<T> {
         self.x * rhs.x + self.y * rhs.y + self.z * rhs.z
     }
 
+    /// Vector of length 1 along `axis`.
     pub fn unit(axis: Axis) -> Self
     where
         T: num_traits::One + num_traits::Zero,
@@ -615,6 +671,7 @@ impl<T> Vector3D<T> {
 }
 
 impl<T> Vector3D<T> {
+    /// Applies `f` to each component.
     pub fn map<U>(self, mut f: impl FnMut(T) -> U) -> Vector3D<U> {
         Vector3D {
             x: f(self.x),
@@ -666,25 +723,35 @@ where
     }
 }
 
+/// A rotation. The renderer needs it normalized.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Zeroable)]
 pub struct Quaternion<T> {
+    /// X component
     pub x: T,
+    /// Y component
     pub y: T,
+    /// Z component
     pub z: T,
+    /// Scalar component
     pub w: T,
 }
 
+/// A pose: a rotation by `rotational` followed by a translation by `linear`.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, Eq, bytemuck::Zeroable)]
 pub struct Twist<T> {
+    /// Translation
     pub linear: Vector3D<T>,
+    /// Rotation
     pub rotational: Quaternion<T>,
 }
 
+/// A pose in world units
 pub type RealTwist = Twist<RealUnit>;
 
 impl RealTwist {
+    /// No rotation and no translation.
     pub const fn identity() -> Self {
         Self {
             linear: Vector3D {
@@ -706,14 +773,18 @@ unsafe impl bytemuck::Pod for Vector3D<f32> {}
 unsafe impl bytemuck::Pod for Quaternion<f32> {}
 unsafe impl bytemuck::Pod for Twist<f32> {}
 
+/// A corner of a triangle as the GPU takes it.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct Vertex {
+    /// Position
     pub position: [f32; 3],
+    /// Unit normal
     pub normal: [f32; 3],
 }
 
 impl Vertex {
+    /// The vertex with another normal.
     pub fn with_normal(self, normal: Vector3D<f32>) -> Self {
         Self {
             normal: [normal.x, normal.y, normal.z],
@@ -740,7 +811,14 @@ impl From<[f32; 3]> for Vertex {
     }
 }
 
+/// Triangles of a cube of 16x16x16 voxels, from
+/// [`CpuTesselator`](crate::tesselator::CpuTesselator).
+///
+/// They replace all the triangles the renderer has for the same `index`, so no
+/// triangles at all remove the chunk.
 pub struct TriangleChunk {
+    /// First voxel of the chunk, its coordinates are multiples of 16
     pub index: DiscretePoint,
+    /// The triangles in world units
     pub triangles: Vec<RealTriangle>,
 }
