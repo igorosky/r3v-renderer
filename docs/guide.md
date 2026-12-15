@@ -173,8 +173,10 @@ let transforms = robot.feed_sensor_input(&joints);
 // transforms.links[link] and transforms.visuals[(link, visual_index)] are RealTwists
 ```
 
-- `urdf::read_file` resolves `package://` and `file://` mesh paths relative to
-  the URDF directory. `urdf::read_str` parses a string.
+- `urdf::read_file` resolves relative mesh paths against the URDF directory and
+  `package://name/` against the closest directory called `name` above the file.
+  Other URLs (`file://` too) are left as they are. `urdf::read_str` parses a
+  string and leaves all paths as they are.
 - Missing joints count as 0, unknown names are ignored.
 - The robot does not draw itself. Upload a mesh per visual (file or primitive)
   and set its transform from `transforms.visuals` every frame. The demo
@@ -207,7 +209,7 @@ pose. `update_grid`, `remove_grid` and `remove_frame` change or remove them.
 ```rust
 let mut camera = OrbitCamera::new(Point3::new(0.0, 0.0, 0.0), 10.0, 30.0, 25.0)
     .with_clip_planes(0.1, 1000.0);
-camera.rotate(5.0, 0.0); // degrees
+camera.rotate(0.1, 0.0); // radians
 camera.zoom(-1.0);
 camera.pan(0.5, 0.0);
 let state = camera.get_state(width as f32 / height as f32);

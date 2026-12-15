@@ -1,13 +1,29 @@
+//! Reading OBJ meshes.
+
 use std::path::Path;
 
 use crate::{geometry::RealTriangle, mesh::Mesh};
 
+/// Reads an OBJ file.
+///
+/// Only positions, texture coordinates and faces are used. Faces with more than
+/// 3 corners are split into triangles. Materials are ignored.
+///
+/// # Errors
+///
+/// When the file can not be read, is not UTF-8 or is not a valid OBJ.
 pub fn read_file(path: &Path) -> Result<Mesh, String> {
     let text = std::fs::read_to_string(path)
         .map_err(|err| format!("Failed to read OBJ '{}': {err}", path.display()))?;
     read_str(&text).map_err(|err| format!("Failed to parse OBJ '{}': {err}", path.display()))
 }
 
+/// [`read_file`] for the contents of a file, e.g. where there is no file
+/// system.
+///
+/// # Errors
+///
+/// When the contents are not UTF-8 or not a valid OBJ.
 pub fn read_bytes(bytes: &[u8]) -> Result<Mesh, String> {
     let text = std::str::from_utf8(bytes).map_err(|err| format!("OBJ is not UTF-8: {err}"))?;
     read_str(text).map_err(|err| format!("Failed to parse OBJ: {err}"))

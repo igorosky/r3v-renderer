@@ -1,3 +1,30 @@
+//! Poses of a robot from its joint positions.
+//!
+//! ```
+//! use std::collections::HashMap;
+//!
+//! use r3v_renderer::Robot;
+//! use r3v_renderer::robot::UrdfRobot;
+//! use r3v_renderer::urdf;
+//!
+//! let description = urdf::read_str(
+//!     r#"<robot name="lift">
+//!         <link name="base"/>
+//!         <link name="platform"/>
+//!         <joint name="lift" type="prismatic">
+//!             <parent link="base"/>
+//!             <child link="platform"/>
+//!             <axis xyz="0 0 1"/>
+//!             <limit lower="0" upper="2" effort="1" velocity="1"/>
+//!         </joint>
+//!     </robot>"#,
+//! )?;
+//! let mut robot = UrdfRobot::from_description(description);
+//! let transforms = robot.feed_sensor_input(&HashMap::from([("lift".to_owned(), 1.5)]));
+//! assert_eq!(transforms.links["platform"].linear.z, 1.5);
+//! # Ok::<(), String>(())
+//! ```
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::{
@@ -6,6 +33,10 @@ use crate::{
     urdf,
 };
 
+/// Forward kinematics of a URDF robot.
+///
+/// It only computes poses. To draw the robot, upload a mesh for each visual
+/// and move it to its pose from [`RobotTransforms::visuals`] every frame.
 pub struct UrdfRobot {
     description: urdf::UrdfRobot,
     root_links: Vec<usize>,
@@ -14,18 +45,26 @@ pub struct UrdfRobot {
 }
 
 impl UrdfRobot {
+    /// The description the robot was built from.
     pub fn description(&self) -> &urdf::UrdfRobot {
         &self.description
     }
 }
 
+/// Poses of the parts of a robot, relative to its root link. They are Z up, as
+/// URDF is.
 #[derive(Debug, Clone)]
 pub struct RobotTransforms {
+    /// Pose of each link by its name
     pub links: HashMap<String, RealTwist>,
+    /// Pose of each visual, by the name of its link and its index in
+    /// [`UrdfLink::visuals`](urdf::UrdfLink::visuals)
     pub visuals: HashMap<(String, usize), RealTwist>,
 }
 
 impl RobotTransforms {
+    /// Moves `point` from the frame of a visual to the one of the robot. `None`
+    /// when there is no such visual.
     pub fn transform_visual_point(
         &self,
         link: &str,
@@ -48,6 +87,7 @@ impl RobotTransforms {
         ])
     }
 
+    /// Position of a link, `None` when there is no such link.
     pub fn get_link_origin(&self, link: &str) -> Option<geometry::Point<f32>> {
         let transform = self.links.get(link)?;
         Some(geometry::Point {
@@ -104,6 +144,12 @@ impl Robot for UrdfRobot {
         }
     }
 
+    /// `input` holds joint positions by the name of the joint, in radians, or in
+    /// meters for prismatic ones. A missing joint is at 0 and unknown names are
+    /// ignored. Limits and `mimic` are not applied. Floating, planar and
+    /// spherical joints do not move.
+    ///
+    /// Links that no chain of joints connects to a root link have no pose.
     fn feed_sensor_input(&mut self, input: &Self::SensorInput) -> Self::Transform {
         let mut link_world = HashMap::new();
         for &index in &self.root_links {

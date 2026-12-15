@@ -1,3 +1,26 @@
+//! Turning voxels into triangles.
+//!
+//! ```
+//! use r3v_renderer::Tesselator;
+//! use r3v_renderer::geometry::PointI;
+//! use r3v_renderer::tesselator::{
+//!     CpuTesselator, CpuTesselatorConfiguration, CpuTesselatorContext,
+//! };
+//!
+//! let mut tesselator = CpuTesselator::new();
+//! tesselator.configure(CpuTesselatorConfiguration {
+//!     voxel_size: 0.1,
+//!     marching_cubes_enabled: false,
+//! });
+//! tesselator.update_input_geometry(&vec![PointI { x: 0, y: 0, z: 0, i: 1 }]);
+//!
+//! let context = CpuTesselatorContext { camera_frustum: None };
+//! let chunks = tesselator.get_output_geometry_delta(&context).unwrap();
+//! let triangles: usize = chunks.iter().map(|chunk| chunk.triangles.len()).sum();
+//! assert_eq!(triangles, 12); // one voxel, two triangles per face
+//! assert!(tesselator.get_output_geometry_delta(&context).is_none());
+//! ```
+
 use rustc_hash::{FxHashMap, FxHashSet};
 
 #[path = "marching_cubes.rs"]
@@ -148,15 +171,27 @@ impl Chunk {
     }
 }
 
+/// Settings of [`CpuTesselator`].
 pub struct CpuTesselatorConfiguration {
+    /// Edge length of a voxel in world units. Set it before the first voxels:
+    /// a later change does not rebuild the chunks that were already returned.
     pub voxel_size: f32,
+    /// Smooth the surface with marching cubes
     pub marching_cubes_enabled: bool,
 }
 
+/// What to tessellate now.
 pub struct CpuTesselatorContext {
+    /// Only chunks in the frustum are rebuilt, the others wait for a later call.
+    /// `None` rebuilds everything that changed.
     pub camera_frustum: Option<Frustum>,
 }
 
+/// Tesselator running on the CPU, on several threads with the `multi-threaded`
+/// feature.
+///
+/// The map is split into chunks of 16x16x16 voxels and only the chunks that
+/// changed are rebuilt.
 pub struct CpuTesselator {
     config: Option<CpuTesselatorConfiguration>,
     chunks: FxHashMap<DiscretePoint, Box<Chunk>>,
@@ -171,6 +206,7 @@ impl Default for CpuTesselator {
 }
 
 impl CpuTesselator {
+    /// A tesselator without voxels. Call [`Tesselator::configure`] before using it.
     pub fn new() -> Self {
         Self {
             config: None,
@@ -180,10 +216,12 @@ impl CpuTesselator {
         }
     }
 
+    /// Whether the surface is smoothed.
     pub fn marching_cubes_enabled(&self) -> bool {
         self.marching_cubes_enabled
     }
 
+    /// Turns smoothing the surface on or off. A change rebuilds every chunk.
     pub fn set_marching_cubes_enabled(&mut self, enabled: bool) {
         if self.marching_cubes_enabled == enabled {
             return;
@@ -221,6 +259,10 @@ impl CpuTesselator {
     /// changed (and the chunks next to them) are tesselated again on the next
     /// `get_output_geometry_delta`; the ones left without voxels come out with
     /// no triangles.
+    ///
+    /// # Panics
+    ///
+    /// Before [`Tesselator::configure`].
     pub fn replace_input_geometry(&mut self, groups: &[VoxelGroup]) {
         self.replace_input_blocks(groups.iter().flat_map(VoxelGroup::blocks));
     }
@@ -500,6 +542,12 @@ impl Tesselator for CpuTesselator {
     type OutputGeometryDelta = Vec<TriangleChunk>;
     type TesselationContext = CpuTesselatorContext;
 
+    /// Every block replaces the one stored at the same place.
+    ///
+    /// # Panics
+    ///
+    /// Before [`Tesselator::configure`]. In debug builds also when a block is not
+    /// aligned as [`PointI`] describes.
     fn update_input_geometry(&mut self, geometry_delta: &Self::InputGeometryDelta) {
         assert!(
             self.config.is_some(),
@@ -538,6 +586,13 @@ impl Tesselator for CpuTesselator {
         }
     }
 
+    /// Chunks to pass to the renderer. One that has no triangles left comes
+    /// without any. Chunks outside the frustum of `context` are left for a later
+    /// call.
+    ///
+    /// # Panics
+    ///
+    /// Before [`Tesselator::configure`].
     fn get_output_geometry_delta(
         &mut self,
         context: &Self::TesselationContext,

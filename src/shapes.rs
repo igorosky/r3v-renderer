@@ -1,8 +1,26 @@
+//! Triangles of simple shapes.
+//!
+//! All shapes are centered on the origin, round ones have their axis along Z,
+//! as in URDF.
+//!
+//! ```
+//! use r3v_renderer::shapes;
+//! use r3v_renderer::urdf::UrdfGeometry;
+//!
+//! assert_eq!(shapes::cuboid([1.0, 2.0, 3.0]).len(), 12);
+//! let mesh = shapes::tessellate(&UrdfGeometry::Sphere { radius: 0.5 });
+//! assert!(mesh.is_some());
+//! ```
+
 use crate::{geometry::RealTriangle, mesh::Mesh, urdf::UrdfGeometry};
 
+/// Segments a round shape has around its axis
 pub const ROUND_SEGMENTS: usize = 32;
+/// Rings of a sphere or of both ends of a capsule, from pole to pole
 pub const SPHERE_RINGS: usize = 16;
 
+/// Mesh of a URDF shape, `None` for [`UrdfGeometry::Mesh`], which has to be
+/// read from its file.
 pub fn tessellate(geometry: &UrdfGeometry) -> Option<Mesh> {
     let triangles = match *geometry {
         UrdfGeometry::Mesh(_) => return None,
@@ -17,6 +35,7 @@ pub fn tessellate(geometry: &UrdfGeometry) -> Option<Mesh> {
     })
 }
 
+/// Box with edges of lengths `size` along x, y and z.
 pub fn cuboid(size: [f32; 3]) -> Vec<RealTriangle> {
     let half = size.map(|edge| edge * 0.5);
     let mut triangles = Vec::with_capacity(12);
@@ -57,11 +76,14 @@ pub fn cuboid(size: [f32; 3]) -> Vec<RealTriangle> {
     triangles
 }
 
+/// Closed cylinder of height `length`.
 pub fn cylinder(radius: f32, length: f32) -> Vec<RealTriangle> {
     let top = length * 0.5;
     lathe(&[(0.0, top), (radius, top), (radius, -top), (0.0, -top)])
 }
 
+/// Cylinder of height `length` with a half sphere on each end, which `length`
+/// does not include. With `length` 0 it is a sphere.
 pub fn capsule(radius: f32, length: f32) -> Vec<RealTriangle> {
     let half_length = length * 0.5;
     let mut profile = Vec::with_capacity(SPHERE_RINGS + 2);

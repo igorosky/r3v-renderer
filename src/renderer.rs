@@ -1,11 +1,19 @@
+//! Rendering on the GPU, and its settings.
+//!
+//! See the [crate docs](crate) for an example.
+
 use std::ops::Range;
 
 use crate::wgpu_utils::*;
 use crate::{Renderer, camera, geometry, grid, mesh, vertex_arena::VertexArena};
 
+/// Black
 pub const DEFAULT_BACKGROUND_COLOR: [f32; 3] = [0.0; 3];
+/// Usual [`WgpuAcceleratedConfiguration::color_depth_range`]
 pub const DEFAULT_COLOR_DEPTH_RANGE: f32 = 50.0;
+/// Usual [`TerrainColoring::height_knee`]
 pub const DEFAULT_HEIGHT_KNEE: f32 = 0.5;
+/// Usual [`TerrainColoring::height_gain`]
 pub const DEFAULT_HEIGHT_GAIN: f32 = 0.35;
 
 /// Format of the frames `render` returns: BGRA, 8 bit sRGB.
@@ -28,28 +36,46 @@ fn surface_format(formats: &[wgpu::TextureFormat]) -> Option<wgpu::TextureFormat
     find(wgpu::TextureFormat::Rgba8Unorm).or_else(|| find(wgpu::TextureFormat::Bgra8Unorm))
 }
 
+/// Settings of [`WgpuAccelerated`].
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WgpuAcceleratedConfiguration {
+    /// Width of the frame in pixels
     pub width: u32,
+    /// Height of the frame in pixels
     pub height: u32,
     /// sRGB, each component in 0..1. The background is opaque.
     pub background_color: [f32; 3],
     /// Distance along the camera's forward axis over which the colormap runs once.
     pub color_depth_range: f32,
+    /// Coloring of the voxels by height instead of distance, off by default
     pub terrain_coloring: TerrainColoring,
 }
 
+/// Coloring of the voxels by their height (Y coordinate).
+///
+/// Voxels at the neutral height are light green, lower ones go to blue and
+/// higher ones through green, yellow and brown to white. Without it voxels are
+/// colored by their distance from the camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TerrainColoring {
+    /// Color by height instead of distance
     pub height_coloring_enabled: bool,
+    /// The neutral height is `robot_height` rather than 0
     pub relative_to_robot: bool,
+    /// Height of the robot, used with `relative_to_robot`
     pub robot_height: f32,
+    /// Added to the neutral height
     pub height_offset: f32,
+    /// Distance from the neutral height from which on the colors change slower.
+    /// Has to be positive.
     pub height_knee: f32,
+    /// How quickly the colors reach the ends of the colormap. Has to be positive.
     pub height_gain: f32,
+    /// Count of flat color bands, 0 for a continuous colormap
     pub height_bands: u32,
 }
 
+/// Coloring by distance.
 impl Default for TerrainColoring {
     fn default() -> Self {
         Self {
@@ -537,6 +563,14 @@ impl Assets {
     }
 }
 
+/// Renderer running on the GPU through wgpu.
+///
+/// There are two kinds. [`WgpuAccelerated::new`] makes one that returns frames
+/// from [`Renderer::render`]. [`WgpuAccelerated::new_for_surface_async`] makes
+/// one that draws into a window or a canvas with [`WgpuAccelerated::present`].
+///
+/// The scene can change any number of times between frames, also while none
+/// is rendered.
 pub struct WgpuAccelerated {
     state: WgpuAcceleratedState,
     active_configuration: Option<WgpuAcceleratedConfiguration>,
@@ -552,14 +586,18 @@ pub struct WgpuAccelerated {
 }
 
 impl WgpuAccelerated {
+    /// Turns skipping the voxel chunks outside the camera view on or off. It is
+    /// on at the start and does not change the picture.
     pub fn set_frustum_culling(&mut self, enabled: bool) {
         self.frustum_culling = enabled;
     }
 
+    /// Whether chunks outside the camera view are skipped.
     pub fn frustum_culling(&self) -> bool {
         self.frustum_culling
     }
 
+    /// Voxel chunks drawn in the last frame, and all there are.
     pub fn drawn_chunks(&self) -> (u32, u32) {
         (self.drawn_chunks, self.vertex_arena.draw_count())
     }
@@ -575,6 +613,7 @@ impl WgpuAccelerated {
         self.environment_visible = visible;
     }
 
+    /// Whether the voxel geometry is drawn.
     pub fn environment_visible(&self) -> bool {
         self.environment_visible
     }
@@ -585,10 +624,14 @@ impl WgpuAccelerated {
         self.surface.is_some()
     }
 
+    /// [`WgpuAccelerated::new_async`] for code that is not async. Does not work on
+    /// the web, where nothing may block.
     pub fn new() -> Option<Self> {
         pollster::block_on(Self::new_async())
     }
 
+    /// A renderer returning frames. `None` when there is no GPU adapter or it gives
+    /// no device.
     pub async fn new_async() -> Option<Self> {
         let instance = wgpu::Instance::default();
         let adapter = instance
@@ -599,8 +642,11 @@ impl WgpuAccelerated {
     }
 
     /// A renderer drawing into `target` (e.g. a canvas on the web) with
-    /// `present`, on an adapter that can. `render` does not work on it. Fails
-    /// without such an adapter or device, or when the surface takes no 8 bit
+    /// `present`, on an adapter that can. `render` does not work on it.
+    ///
+    /// # Errors
+    ///
+    /// Without such an adapter or device, or when the surface takes no 8 bit
     /// RGBA or BGRA format.
     pub async fn new_for_surface_async(
         target: impl Into<wgpu::SurfaceTarget<'static>>,
@@ -1065,6 +1111,10 @@ impl WgpuAccelerated {
     /// made by `new_for_surface_async` and presents it. False when the
     /// surface had no texture to draw into (e.g. it is hidden or was
     /// resized meanwhile): the frame is skipped, the next one may work.
+    ///
+    /// # Panics
+    ///
+    /// Before [`Renderer::configure`], and on a renderer without a surface.
     pub fn present(&mut self, camera_state: &camera::CameraState) -> bool {
         let config = self
             .active_configuration
@@ -1107,6 +1157,10 @@ impl WgpuAccelerated {
     /// `Renderer::render` for callers that can not block: waiting for the
     /// previous frame to be read back is awaited instead. The web has to
     /// render this way, blocking there never lets the read back finish.
+    ///
+    /// # Panics
+    ///
+    /// As [`Renderer::render`] does.
     pub async fn render_async(&mut self, camera_state: &camera::CameraState, output: &mut [u8]) {
         let config = self
             .active_configuration
@@ -1223,6 +1277,8 @@ impl Renderer for WgpuAccelerated {
 
     type CameraState = camera::CameraState;
 
+    /// Takes effect with the next frame. After a change of the size the next
+    /// [`Renderer::render`] gives zeros, like the first one.
     fn configure(&mut self, configuration: Self::Configuration) {
         self.state.queue.write_buffer(
             &self.state.colormap_buffer,
@@ -1234,6 +1290,22 @@ impl Renderer for WgpuAccelerated {
         self.submit_writes();
     }
 
+    /// Writes `width * height * 4` bytes: BGRA, 8 bit sRGB, rows from the top, no
+    /// padding.
+    ///
+    /// Frames come back **one call late**: a call starts drawing its frame and
+    /// returns the one of the previous call. The first call, and the first one
+    /// after a change of the size, gives zeros. Call it twice to get a single
+    /// image.
+    ///
+    /// It blocks until the previous frame is done, so it does not work on the
+    /// web. Use [`WgpuAccelerated::render_async`] there.
+    ///
+    /// # Panics
+    ///
+    /// Before [`Renderer::configure`], when `output` is too small, when the
+    /// GPU can not take a frame of the configured size, and on a renderer made
+    /// for a surface.
     fn render(&mut self, camera_state: &Self::CameraState, output: &mut [u8]) {
         pollster::block_on(self.render_async(camera_state, output))
     }
@@ -1255,6 +1327,10 @@ impl Renderer for WgpuAccelerated {
         self.submit_writes();
     }
 
+    /// # Panics
+    ///
+    /// When the mesh has texture coordinates for another count of triangles than
+    /// it has.
     fn upload_asset(
         &mut self,
         description: Self::AssetDescription,
@@ -1269,6 +1345,9 @@ impl Renderer for WgpuAccelerated {
         (first_instance..first_instance + instances as u64).collect()
     }
 
+    /// # Panics
+    ///
+    /// When there is no such instance.
     fn set_asset_transform(
         &mut self,
         instance_id: Self::AssetInstanceId,
@@ -1277,14 +1356,23 @@ impl Renderer for WgpuAccelerated {
         self.assets.set_transform(instance_id as usize, transform);
     }
 
+    /// # Panics
+    ///
+    /// When there is no such instance.
     fn set_asset_visibility(&mut self, instance_id: Self::AssetInstanceId, visible: bool) {
         self.assets.set_visible(instance_id as usize, visible);
     }
 
+    /// # Panics
+    ///
+    /// When there is no such instance.
     fn set_asset_color(&mut self, instance_id: Self::AssetInstanceId, color: [f32; 3]) {
         self.assets.set_color(instance_id as usize, color);
     }
 
+    /// # Panics
+    ///
+    /// When `rgba` does not hold `width * height * 4` bytes.
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Self::TextureId {
         let texture =
             self.assets
@@ -1293,6 +1381,9 @@ impl Renderer for WgpuAccelerated {
         texture
     }
 
+    /// # Panics
+    ///
+    /// When there is no such instance or texture.
     fn set_asset_texture(
         &mut self,
         instance_id: Self::AssetInstanceId,
@@ -1301,14 +1392,25 @@ impl Renderer for WgpuAccelerated {
         self.assets.set_texture(instance_id as usize, texture);
     }
 
+    /// # Panics
+    ///
+    /// When a size is negative, a resolution is not positive, either is not
+    /// finite, or the grid has more than [`MAX_GRID_LINES`](grid::MAX_GRID_LINES)
+    /// lines.
     fn create_grid(&mut self, description: Self::GridDescription) -> Self::GridId {
         self.grids.create(&self.state.device, description)
     }
 
+    /// # Panics
+    ///
+    /// When there is no such grid, and as [`Renderer::create_grid`] does.
     fn update_grid(&mut self, grid_id: Self::GridId, description: Self::GridDescription) {
         self.grids.update(&self.state.device, grid_id, description);
     }
 
+    /// # Panics
+    ///
+    /// When there is no such grid.
     fn remove_grid(&mut self, grid_id: Self::GridId) {
         self.grids.remove(grid_id);
     }

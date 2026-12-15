@@ -1,6 +1,25 @@
+//! The camera frames are rendered from.
+//!
+//! ```
+//! use cgmath::Point3;
+//! use r3v_renderer::Camera;
+//! use r3v_renderer::camera::OrbitCamera;
+//!
+//! let mut camera =
+//!     OrbitCamera::new(Point3::new(0.0, 0.0, 0.0), 10.0, 30.0, 25.0).with_clip_planes(0.1, 1000.0);
+//! camera.rotate(10_f32.to_radians(), 0.0);
+//! camera.zoom(-1.0);
+//! assert_eq!(camera.distance, 9.0);
+//!
+//! let state = camera.get_state(16.0 / 9.0);
+//! assert!(state.frustum().intersects_box([-1.0; 3], [1.0; 3]));
+//! ```
+
 use crate::Camera;
 use cgmath::prelude::*;
 
+// Public only for the tests
+#[doc(hidden)]
 #[repr(C)]
 #[derive(Debug, Copy, Clone, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct CameraUniform {
@@ -35,25 +54,32 @@ impl Default for CameraUniform {
     }
 }
 
+/// What rendering needs to know about a camera.
 #[derive(Debug, Copy, Clone)]
 pub struct CameraState {
+    /// World to clip space, with depth in 0..1 as wgpu has it
     pub view_proj: cgmath::Matrix4<f32>,
+    /// Position of the camera in the world
     pub position: cgmath::Point3<f32>,
+    /// Unit vector along which the camera looks
     pub forward: cgmath::Vector3<f32>,
 }
 
 impl CameraState {
+    /// The part of the world the camera sees.
     pub fn frustum(&self) -> Frustum {
         Frustum::from_view_proj(&self.view_proj)
     }
 }
 
+/// The part of the world a camera sees, bounded by 6 planes.
 #[derive(Debug, Copy, Clone, PartialEq)]
 pub struct Frustum {
     planes: [cgmath::Vector4<f32>; 6],
 }
 
 impl Frustum {
+    /// Frustum of a [`CameraState::view_proj`].
     pub fn from_view_proj(view_proj: &cgmath::Matrix4<f32>) -> Self {
         let row = |i| view_proj.row(i);
         Self {
@@ -68,6 +94,8 @@ impl Frustum {
         }
     }
 
+    /// Whether the box between the corners `min` and `max` may be visible. Never
+    /// false for a visible box, but can be true for one just outside.
     pub fn intersects_box(&self, min: [f32; 3], max: [f32; 3]) -> bool {
         self.planes.iter().all(|plane| {
             let corner = cgmath::Vector4::new(
@@ -82,7 +110,7 @@ impl Frustum {
 }
 
 #[rustfmt::skip]
-pub const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::new(
+const OPENGL_TO_WGPU_MATRIX: cgmath::Matrix4<f32> = cgmath::Matrix4::new(
     1.0, 0.0, 0.0, 0.0,
     0.0, 1.0, 0.0, 0.0,
     0.0, 0.0, 0.5, 0.0,
@@ -99,17 +127,34 @@ struct CameraBasis {
     up: cgmath::Vector3<f32>,
 }
 
+/// Camera circling a target point, with Y up.
+///
+/// The vertical field of view is 45 degrees.
 pub struct OrbitCamera {
+    /// Point the camera looks at
     pub target: cgmath::Point3<f32>,
+    /// Distance from the target
     pub distance: f32,
+    /// Angle around the Y axis in radians, at 0 the camera is on the +Z side of
+    /// the target
     pub yaw: f32,
+    /// Angle above the target in radians. The methods of [`Camera`] keep it just
+    /// below a right angle, where the camera would look straight down.
     pub pitch: f32,
+    /// Distance of the near clip plane, nothing closer is drawn
     pub near: f32,
+    /// Distance of the far clip plane, nothing further is drawn
     pub far: f32,
+    // Set by every change and never cleared. Public for the bindings, which
+    // have it in their API.
+    #[doc(hidden)]
     pub new_uniform_available: bool,
 }
 
 impl OrbitCamera {
+    /// Camera looking at `target` from `distance`, with the angles in degrees and
+    /// clip planes at 0.1 and 100. The angles and the distance are not limited
+    /// here, unlike in [`Camera::look_at`].
     pub fn new(target: cgmath::Point3<f32>, distance: f32, yaw_deg: f32, pitch_deg: f32) -> Self {
         Self {
             target,
@@ -139,10 +184,12 @@ impl OrbitCamera {
         }
     }
 
+    /// Unit vector from the camera to the target.
     pub fn forward(&self) -> cgmath::Vector3<f32> {
         self.calculate_basis().forward
     }
 
+    /// The camera with other clip planes. They need `0 < near < far`.
     pub fn with_clip_planes(mut self, near: f32, far: f32) -> Self {
         self.near = near;
         self.far = far;
@@ -150,6 +197,7 @@ impl OrbitCamera {
     }
 }
 
+/// At distance 5 from the origin, on its +Z side.
 impl Default for OrbitCamera {
     fn default() -> Self {
         Self::new(cgmath::Point3::new(0.0, 0.0, 0.0), 5.0, 0.0, 0.0)
@@ -157,6 +205,7 @@ impl Default for OrbitCamera {
 }
 
 impl Camera for OrbitCamera {
+    /// The pitch stops just before the camera would look straight up or down.
     fn rotate(&mut self, delta_yaw: f32, delta_pitch: f32) {
         self.yaw += delta_yaw;
         self.pitch += delta_pitch;
@@ -164,6 +213,7 @@ impl Camera for OrbitCamera {
         self.new_uniform_available = true;
     }
 
+    /// The distance stays at least 0.1.
     fn zoom(&mut self, delta_distance: f32) {
         self.distance += delta_distance;
         self.distance = self.distance.max(MIN_DISTANCE);
@@ -177,6 +227,10 @@ impl Camera for OrbitCamera {
         self.new_uniform_available = true;
     }
 
+    /// # Panics
+    ///
+    /// When `aspect_ratio` is 0, a clip plane is not positive or both are at the
+    /// same distance.
     fn get_state(&self, aspect_ratio: f32) -> CameraState {
         let basis = self.calculate_basis();
         let view = cgmath::Matrix4::look_at_rh(basis.eye, self.target, basis.up);
@@ -194,6 +248,8 @@ impl Camera for OrbitCamera {
         }
     }
 
+    /// The distance and the pitch are limited as in [`Camera::zoom`] and
+    /// [`Camera::rotate`].
     fn look_at(
         &mut self,
         target: crate::geometry::Point<f32>,
