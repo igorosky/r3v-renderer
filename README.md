@@ -10,6 +10,8 @@
 </p>
 
 <p align="center">
+  <a href="https://crates.io/crates/r3v-renderer"><img src="https://img.shields.io/crates/v/r3v-renderer.svg" alt="crates.io"></a>
+  <a href="https://docs.rs/r3v-renderer"><img src="https://img.shields.io/docsrs/r3v-renderer" alt="docs.rs"></a>
   <a href="https://github.com/igorosky/r3v-renderer/actions/workflows/ci.yml"><img src="https://github.com/igorosky/r3v-renderer/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
   <a href="https://igorosky.github.io/r3v-renderer/"><img src="https://github.com/igorosky/r3v-renderer/actions/workflows/coverage.yml/badge.svg" alt="Coverage"></a>
 </p>
@@ -49,11 +51,11 @@ flowchart LR
 
 ## Quick start
 
-Add the crate (it is not on crates.io yet) and `cgmath` for the camera target:
+Add the crate and `cgmath` for the camera target:
 
 ```toml
 [dependencies]
-r3v-renderer = { git = "https://github.com/igorosky/r3v-renderer" }
+r3v-renderer = "0.1"
 cgmath = "0.18"
 ```
 
@@ -239,16 +241,20 @@ and grids. See [docs/demo.md](docs/demo.md) for every control.
 
 | Document | What is inside |
 |---|---|
+| [docs.rs/r3v-renderer](https://docs.rs/r3v-renderer) | Rust API reference |
 | [docs/guide.md](docs/guide.md) | How the pieces work: voxel input, tesselator, renderer settings, meshes, robots, grids, camera |
 | [docs/bindings.md](docs/bindings.md) | C, C++, Python and JavaScript details |
 | [docs/demo.md](docs/demo.md) | The demo window and its controls |
 
 ## Development
 
+The library needs Rust 1.90 or newer.
+
 ```bash
 ./test.sh                 # clippy (warnings are errors) and tests, every group
 ./test.sh core            # one group: core, c, python or js
 cargo fmt --all --check
+cargo doc --no-deps --open  # Rust API reference
 ./coverage.sh             # line coverage, lcov files in target/coverage
 cargo bench --bench frustum_culling
 ```
@@ -281,4 +287,5 @@ cargo bench --bench frustum_culling
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+MIT, see [LICENSE](LICENSE). The turbo colormap in `src/turbo_colormap.rs` is
+from Google and under Apache-2.0, see [LICENSE-APACHE](LICENSE-APACHE).
