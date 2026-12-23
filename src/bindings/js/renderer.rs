@@ -11,6 +11,7 @@ use crate::{
     camera::CameraState,
     grid::GridDescription,
     lines::{LineDescription, MAX_LINE_POINTS},
+    markers::{MAX_MARKERS, MarkerShape, MarkersDescription},
     renderer::{DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring},
 };
 
@@ -73,43 +74,42 @@ fn grid_description(value: &JsValue, what: What) -> Result<GridDescription> {
     })
 }
 
-/// The 3 component vectors of `value`: a `Float32Array` of `3 * n` numbers
-/// (the fast path, copied in one go) or an array of `n` arrays of 3 numbers.
+/// `RangeError` for a list of more than `max` entries.
+fn check_entries(entries: usize, max: usize, what: What) -> Result<()> {
+    if entries > max {
+        return Err(range_error(format!(
+            "{} has {entries} entries, at most {max} fit",
+            what()
+        )));
+    }
+    Ok(())
+}
+
+/// The `N` component vectors of `value`: a `Float32Array` of `N * n` numbers
+/// (the fast path, copied in one go) or an array of `n` arrays of `N` numbers.
 /// More than `max` vectors are refused before any is read.
-fn vectors(value: &JsValue, max: usize, what: What) -> Result<Vec<[f32; 3]>> {
+fn vectors<const N: usize>(value: &JsValue, max: usize, what: What) -> Result<Vec<[f32; N]>> {
     if let Some(flat) = value.dyn_ref::<Float32Array>() {
         let len = flat.length() as usize;
-        if !len.is_multiple_of(3) {
+        if !len.is_multiple_of(N) {
             return Err(range_error(format!(
-                "{} holds {len} numbers, 3 per entry are needed",
+                "{} holds {len} numbers, {N} per entry are needed",
                 what()
             )));
         }
-        if len / 3 > max {
-            return Err(range_error(format!(
-                "{} has {} entries, at most {max} fit",
-                what(),
-                len / 3
-            )));
-        }
-        let mut vectors = vec![[0.0; 3]; len / 3];
+        check_entries(len / N, max, what)?;
+        let mut vectors = vec![[0.0; N]; len / N];
         flat.copy_to(bytemuck::cast_slice_mut(&mut vectors));
         return Ok(vectors);
     }
     let Some(entries) = value.dyn_ref::<Array>() else {
         return Err(type_error(format!(
-            "{} must be a Float32Array or an array of 3 numbers each (got {})",
+            "{} must be a Float32Array or an array of {N} numbers each (got {})",
             what(),
             describe(value)
         )));
     };
-    if entries.length() as usize > max {
-        return Err(range_error(format!(
-            "{} has {} entries, at most {max} fit",
-            what(),
-            entries.length()
-        )));
-    }
+    check_entries(entries.length() as usize, max, what)?;
     entries
         .iter()
         .enumerate()
@@ -135,6 +135,67 @@ fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
                 describe(&depth_test)
             ))
         })?,
+    })
+}
+
+/// The numbers of `value`: a `Float32Array` or an array of numbers. More than
+/// `max` are refused before any is read.
+fn scalars(value: &JsValue, max: usize, what: What) -> Result<Vec<f32>> {
+    if let Some(flat) = value.dyn_ref::<Float32Array>() {
+        check_entries(flat.length() as usize, max, what)?;
+        return Ok(flat.to_vec());
+    }
+    let Some(entries) = value.dyn_ref::<Array>() else {
+        return Err(type_error(format!(
+            "{} must be a Float32Array or an array of numbers (got {})",
+            what(),
+            describe(value)
+        )));
+    };
+    check_entries(entries.length() as usize, max, what)?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, entry)| Ok(number(&entry, &|| format!("{}[{k}]", what()))? as f32))
+        .collect()
+}
+
+fn marker_shape(value: &JsValue, what: What) -> Result<MarkerShape> {
+    Ok(match string(value, what)?.as_str() {
+        "sphere" => MarkerShape::Sphere,
+        "cube" => MarkerShape::Cube,
+        "cone" => MarkerShape::Cone,
+        "arrow" => MarkerShape::Arrow,
+        other => {
+            return Err(range_error(format!(
+                "{} must be \"sphere\", \"cube\", \"cone\" or \"arrow\", got {other:?}",
+                what()
+            )));
+        }
+    })
+}
+
+/// A `MarkersDescription`: every field but `orientations` is required. Whether
+/// the values are valid is for `MarkersDescription::validate`.
+fn markers_description(value: &JsValue, what: What) -> Result<MarkersDescription> {
+    let shape = property(value, "shape", what)?;
+    let positions = property(value, "positions", what)?;
+    let scales = property(value, "scales", what)?;
+    let colors = property(value, "colors", what)?;
+    let orientations = property(value, "orientations", what)?;
+    Ok(MarkersDescription {
+        shape: marker_shape(&shape, &|| format!("{}.shape", what()))?,
+        positions: vectors(&positions, MAX_MARKERS, &|| format!("{}.positions", what()))?,
+        // At most one value per marker
+        scales: scalars(&scales, MAX_MARKERS, &|| format!("{}.scales", what()))?,
+        colors: vectors(&colors, MAX_MARKERS, &|| format!("{}.colors", what()))?,
+        orientations: if orientations.is_undefined() || orientations.is_null() {
+            None
+        } else {
+            Some(vectors(&orientations, MAX_MARKERS, &|| {
+                format!("{}.orientations", what())
+            })?)
+        },
     })
 }
 
@@ -675,6 +736,50 @@ impl JsWgpuRenderer {
     ) -> Result<()> {
         let id = index(&id, &|| "id".to_owned())?;
         self.with(|renderer| Ok(renderer.remove_line_strip(id)?))
+    }
+
+    /// `Renderer::create_markers`: adds a set of markers, one `shape`
+    /// (`"sphere"`, `"cube"`, `"cone"` or `"arrow"`, the last two pointing
+    /// along +X) at each of the `positions` (a flat `Float32Array` of `3 * n`
+    /// coordinates, in the world, Y up). `scales` is the edge, diameter or
+    /// arrow length in meters and `colors` are sRGB between 0 and 1, both one
+    /// for all markers or one per marker; `orientations`, which may be left
+    /// out, a quaternion x, y, z, w per marker. Returns its id; ids count up
+    /// from 0, apart from the ids of assets and other things, and are not
+    /// reused. `RangeError` (and nothing is changed) for an unknown shape, a
+    /// length that does not fit, a value that is not finite or out of range or
+    /// more than 2**20 markers; `TypeError` for fields of the wrong type or
+    /// missing.
+    pub fn create_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "MarkersDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let description = markers_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_markers(description)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_markers`: replaces the description of a set, with any
+    /// number of markers, checked as by `create_markers`. `RangeError` for an
+    /// id that is not a set of markers (any more) too.
+    pub fn update_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "MarkersDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let description = markers_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_markers(id, description)?))
+    }
+
+    /// `Renderer::remove_markers`. `RangeError` for an id that is not a set of
+    /// markers (any more).
+    pub fn remove_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_markers(id)?))
     }
 
     /// `Renderer::set_frame_transform`: sets the world pose of the frame

@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(feature = "js")]
-use crate::{lines::LineDescription, renderer::MAX_GEOMETRY_LAYERS};
+use crate::{lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS};
 
 /// Bytes per pixel of a rendered frame.
 const PIXEL_SIZE: usize = 4;
@@ -557,6 +557,42 @@ impl CheckedRenderer {
     pub(crate) fn remove_line_strip(&mut self, line_id: u64) -> Result<()> {
         self.check_line_id(line_id)?;
         self.renderer.remove_line_strip(line_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_markers(&mut self, description: MarkersDescription) -> Result<u64> {
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(self.renderer.create_markers(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_markers_id(&self, markers_id: u64) -> Result<()> {
+        if self.renderer.has_markers(markers_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "markers {markers_id} do not exist or were removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_markers(
+        &mut self,
+        markers_id: u64,
+        description: MarkersDescription,
+    ) -> Result<()> {
+        self.check_markers_id(markers_id)?;
+        description.validate().map_err(Error::invalid_argument)?;
+        self.renderer.update_markers(markers_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_markers(&mut self, markers_id: u64) -> Result<()> {
+        self.check_markers_id(markers_id)?;
+        self.renderer.remove_markers(markers_id);
         Ok(())
     }
 

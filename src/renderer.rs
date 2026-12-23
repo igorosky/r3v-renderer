@@ -6,7 +6,7 @@ use std::{collections::BTreeMap, ops::Range};
 
 use crate::wgpu_utils::*;
 use crate::{
-    Renderer, camera, geometry, grid, lines, mesh, range_allocator::RangeAllocator,
+    Renderer, camera, geometry, grid, lines, markers, mesh, range_allocator::RangeAllocator,
     vertex_arena::VertexArena,
 };
 
@@ -117,6 +117,12 @@ fn assert_layer(layer: u32) {
 }
 
 fn assert_valid_line(description: &lines::LineDescription) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
+}
+
+fn assert_valid_markers(description: &markers::MarkersDescription) {
     if let Err(message) = description.validate() {
         panic!("{message}");
     }
@@ -785,6 +791,7 @@ pub struct WgpuAccelerated {
     assets: Assets,
     grids: grid::Grids,
     lines: lines::LineBatch,
+    markers: markers::MarkerBatch,
     frame_index: usize,
     frustum_culling: bool,
     drawn_chunks: u32,
@@ -824,6 +831,12 @@ impl WgpuAccelerated {
     /// since.
     pub fn has_line_strip(&self, line_id: u64) -> bool {
         self.lines.contains(line_id)
+    }
+
+    /// Whether `markers_id` was returned by `create_markers` and not removed
+    /// since.
+    pub fn has_markers(&self, markers_id: u64) -> bool {
+        self.markers.contains(markers_id)
     }
 
     /// Whether `instance_id` was returned by `upload_asset` and its asset not
@@ -1097,6 +1110,7 @@ impl WgpuAccelerated {
         let assets = Assets::new(&device, &queue);
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
         let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
+        let markers = markers::MarkerBatch::new(&device, &camera_bind_group_layout, color_format);
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Asset Pipeline Layout"),
@@ -1197,6 +1211,7 @@ impl WgpuAccelerated {
             assets,
             grids,
             lines,
+            markers,
             frame_index: 0,
             frustum_culling: true,
             drawn_chunks: 0,
@@ -1353,6 +1368,8 @@ impl WgpuAccelerated {
                 }
             }
         }
+        self.markers
+            .draw(&mut render_pass, &self.state.camera_bind_group);
         self.grids
             .draw(&mut render_pass, &self.state.camera_bind_group);
         self.lines
@@ -1554,6 +1571,9 @@ impl Renderer for WgpuAccelerated {
 
     type LineId = u64;
     type LineDescription = lines::LineDescription;
+
+    type MarkersId = u64;
+    type MarkersDescription = markers::MarkersDescription;
 
     type CameraState = camera::CameraState;
 
@@ -1777,6 +1797,27 @@ impl Renderer for WgpuAccelerated {
 
     fn remove_line_strip(&mut self, id: Self::LineId) {
         self.lines.remove(id);
+    }
+
+    fn create_markers(&mut self, description: Self::MarkersDescription) -> Self::MarkersId {
+        assert_valid_markers(&description);
+        let id = self
+            .markers
+            .create(&self.state.device, &self.state.queue, &description);
+        self.submit_writes();
+        id
+    }
+
+    fn update_markers(&mut self, id: Self::MarkersId, description: Self::MarkersDescription) {
+        assert!(self.markers.contains(id), "markers {id} do not exist");
+        assert_valid_markers(&description);
+        self.markers
+            .update(&self.state.device, &self.state.queue, id, &description);
+        self.submit_writes();
+    }
+
+    fn remove_markers(&mut self, id: Self::MarkersId) {
+        self.markers.remove(&self.state.queue, id);
     }
 
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform) {
@@ -2682,6 +2723,103 @@ mod tests {
         assert!(drift.abs() < 1 << 20, "{drift} bytes");
         assert_eq!(frame(&mut renderer), before);
         renderer.remove_asset(empty[0]);
+    }
+
+    /// Markers are an upload path of their own: setting them again and again
+    /// without a frame neither stages nor allocates for good.
+    #[test]
+    fn marker_updates_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Renderer,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const MARKERS: usize = 100_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 100;
+        // A marker is a position, a scale, a rotation and a color
+        const UPDATE_BYTES: isize = (MARKERS * std::mem::size_of::<[f32; 11]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let markers = |version: usize| MarkersDescription {
+            shape: MarkerShape::Sphere,
+            positions: (0..MARKERS)
+                .map(|k| [k as f32 * 1.0e-3, version as f32, 0.0])
+                .collect(),
+            scales: vec![0.1],
+            colors: vec![[0.25, 0.5, 0.75]],
+            orientations: None,
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_markers(markers(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_markers(id, markers(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Creating and removing sets over and over neither stages nor allocates for good
+        renderer.remove_markers(id);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            let id = renderer.create_markers(markers(version));
+            renderer.remove_markers(id);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} creations and removals of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "markers 0 do not exist")]
+    fn removed_markers_can_not_be_updated() {
+        use super::WgpuAccelerated;
+        use crate::{
+            Renderer,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let markers = MarkersDescription {
+            shape: MarkerShape::Cube,
+            positions: vec![[0.0; 3]],
+            scales: vec![1.0],
+            colors: vec![[1.0; 3]],
+            orientations: None,
+        };
+        let id = renderer.create_markers(markers.clone());
+        renderer.remove_markers(id);
+        renderer.create_markers(markers.clone());
+        renderer.update_markers(id, markers);
     }
 
     #[test]

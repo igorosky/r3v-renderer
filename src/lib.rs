@@ -94,6 +94,7 @@ pub mod camera;
 pub mod geometry;
 pub mod grid;
 pub mod lines;
+pub mod markers;
 pub mod mesh;
 pub mod obj;
 pub mod renderer;
@@ -213,6 +214,11 @@ pub trait Renderer {
     /// A line strip to draw
     type LineDescription;
 
+    /// Identifies a set of markers
+    type MarkersId;
+    /// Many markers of one shape to draw
+    type MarkersDescription;
+
     /// Where the scene is seen from, see [`Camera::get_state`]
     type CameraState;
 
@@ -291,6 +297,18 @@ pub trait Renderer {
     fn update_line_strip(&mut self, id: Self::LineId, description: Self::LineDescription);
     /// Removes a strip. Panics for an id that was removed or never made.
     fn remove_line_strip(&mut self, id: Self::LineId);
+    /// Adds a set of markers: many instances of one shape, each with its own
+    /// position, scale, color and orientation, set in one call. Ids count up
+    /// from 0, apart from all other ids, and are never reused. Panics for a
+    /// description that `MarkersDescription::validate` refuses.
+    fn create_markers(&mut self, description: Self::MarkersDescription) -> Self::MarkersId;
+    /// Replaces the description of a set made by `create_markers`, with any
+    /// number of markers. Panics for an id that was removed or never made,
+    /// and for a description that `MarkersDescription::validate` refuses.
+    fn update_markers(&mut self, id: Self::MarkersId, description: Self::MarkersDescription);
+    /// Removes a set of markers. Panics for an id that was removed or never
+    /// made.
+    fn remove_markers(&mut self, id: Self::MarkersId);
     /// Sets the pose in the world of a named frame, such as a robot link,
     /// for the grids placed relative to it.
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform);

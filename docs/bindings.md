@@ -123,6 +123,16 @@ Differences from the other languages:
   `Float32Array` that is not a multiple of 3 long and an unknown or removed id
   are a `RangeError` (nothing is changed), a field of the wrong type a
   `TypeError`.
+- Markers (see the [guide](guide.md#markers)) are JavaScript and Rust only so
+  far: `create_markers(description)` returns an id,
+  `update_markers(id, description)` and `remove_markers(id)`. The description
+  is `{ shape, positions, scales, colors, orientations }`, where `shape` is
+  `"sphere"`, `"cube"`, `"cone"` or `"arrow"` and only `orientations` may be
+  left out. The others are flat `Float32Array`s (`3 * n`, `n` or 1, `3 * n` or
+  3, `4 * n` numbers) or arrays of numbers (`scales`) and of arrays. An unknown
+  shape, a length that does not fit, a value that is not finite or out of
+  range, more than 2^20 markers and an unknown or removed id are a `RangeError`
+  (nothing is changed), a field of the wrong type a `TypeError`.
 - Inputs are read by property name, so plain objects work
   (`{ x, y, z, i }` for a block). Vectors are arrays of numbers.
 - Data that only comes out (triangle chunks, URDF descriptions, robot

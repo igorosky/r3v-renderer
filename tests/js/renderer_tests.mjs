@@ -1214,6 +1214,9 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.create_line_strip(acrossTheFrame()),
         () => renderer.update_line_strip(0, acrossTheFrame()),
         () => renderer.remove_line_strip(0),
+        () => renderer.create_markers(rowOfSpheres()),
+        () => renderer.update_markers(0, rowOfSpheres()),
+        () => renderer.remove_markers(0),
         () => renderer.set_frame_transform("base_link", IDENTITY),
     ].map((call) => throws(call, Error, "still running"));
     await pending;
@@ -1742,6 +1745,177 @@ async function renderer_line_strip_checks_arguments() {
     check(renderer.create_line_strip(acrossTheFrame()) === 1);
 }
 
+// ----------------------------------------------------------------- markers
+
+/** Spheres in a row along x, seen from above by `markersCamera`. */
+function rowOfSpheres(fields = {}) {
+    return {
+        shape: "sphere",
+        positions: new Float32Array([-2, 0, 0, 0, 0, 0, 2, 0, 0]),
+        scales: new Float32Array([1]),
+        colors: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
+        ...fields,
+    };
+}
+
+/** About 6 units across at the ground, +X to the right and -Z up. */
+const markersCamera = () => new rr.OrbitCamera([0, 0, 0], 7.5, 0, 89);
+
+/** The red, green and blue of the pixel at (x, y) of a 64 wide frame. */
+const rgbAt = (frame, x, y) => {
+    const offset = (y * 64 + x) * 4;
+    return [frame[offset + 2], frame[offset + 1], frame[offset]];
+};
+
+/** Columns of the middle row where the markers of rowOfSpheres are. */
+const MARKER_COLUMNS = [11, 32, 53];
+
+async function renderer_draws_markers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const shown = async () => {
+        const frame = await renderNow(renderer, camera, w, h);
+        return MARKER_COLUMNS.map((x) => lit(frame, w, x, h / 2));
+    };
+
+    const id = renderer.create_markers(rowOfSpheres());
+    check(id === 0);
+    const frame = await renderNow(renderer, camera, w, h);
+    MARKER_COLUMNS.forEach((x, k) => {
+        const rgb = rgbAt(frame, x, h / 2);
+        check(rgb.every((value, channel) => (value > 0) === (channel === k)), `marker ${k} is ${rgb}`);
+    });
+    check(!lit(frame, w, 21, h / 2) && !lit(frame, w, w / 2, 2));
+
+    renderer.update_markers(id, rowOfSpheres({ positions: new Float32Array([2, 0, 0]), colors: new Float32Array([1, 1, 1]) }));
+    check(same(await shown(), [false, false, true]));
+    renderer.update_markers(id, rowOfSpheres({ scales: new Float32Array([1, 0, 1]) }));
+    check(same(await shown(), [true, false, true]));
+    // Arrays of numbers work too, and every shape
+    for (const shape of ["cube", "cone", "arrow", "sphere"]) {
+        renderer.update_markers(id, {
+            shape,
+            positions: [[-2, 0, 0], [0, 0, 0], [2, 0, 0]],
+            scales: [1, 1, 1],
+            colors: [[1, 1, 1]],
+            orientations: [[0, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0, 2]],
+        });
+        check(same(await shown(), [true, true, true]), shape);
+    }
+    renderer.update_markers(id, rowOfSpheres({
+        positions: new Float32Array(0), colors: new Float32Array(0), orientations: null,
+    }));
+    check(same(await shown(), [false, false, false]));
+
+    renderer.update_markers(id, rowOfSpheres());
+    check(same(renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1), [0]), "markers take no instance ids");
+    renderer.set_asset_visibility(0, false);
+    renderer.remove_markers(id);
+    check(same(await shown(), [false, false, false]));
+    check(renderer.create_markers(rowOfSpheres()) === 1);
+}
+
+async function renderer_marker_arguments_are_checked() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const id = renderer.create_markers(rowOfSpheres());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const bad = async (fields, cls, message) => {
+        await throws(() => renderer.create_markers(rowOfSpheres(fields)), cls, message);
+        await throws(() => renderer.update_markers(id, rowOfSpheres(fields)), cls, message);
+    };
+    const floats = (values) => new Float32Array(values);
+
+    await bad({ positions: floats([0, 0]) }, RangeError, "description.positions holds 2 numbers, 3 per entry");
+    await bad({ colors: floats([1, 0]) }, RangeError, "description.colors holds 2 numbers, 3 per entry");
+    await bad({ orientations: floats([0, 0, 0, 1, 0]) }, RangeError,
+        "description.orientations holds 5 numbers, 4 per entry");
+    for (const scales of [[], [1, 1], [1, 1, 1, 1]]) {
+        await bad({ scales: floats(scales) }, RangeError, "one scale or one per marker (3)");
+    }
+    for (const colors of [[], [1, 0, 0, 0, 1, 0]]) {
+        await bad({ colors: floats(colors) }, RangeError, "one color or one per marker (3)");
+    }
+    await bad({ orientations: floats([0, 0, 0, 1]) }, RangeError, "one orientation per marker (3)");
+    for (const value of [NaN, Infinity, -Infinity]) {
+        await bad({ positions: floats([0, 0, 0, value, 0, 0, 0, 0, 0]) }, RangeError, "marker position 1");
+        await bad({ scales: floats([value]) }, RangeError, "marker scale 0");
+        await bad({ colors: floats([0, value, 0]) }, RangeError, "marker color 0");
+        await bad({ orientations: floats([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, value, 1]) }, RangeError,
+            "marker orientation 2");
+    }
+    await bad({ scales: floats([-1]) }, RangeError, "marker scale 0");
+    await bad({ colors: floats([0, 1.5, 0]) }, RangeError, "between 0 and 1");
+    await bad({ orientations: new Float32Array(12) }, RangeError, "marker orientation 0");
+    const tooMany = 2 ** 20 + 1;
+    await bad({ positions: new Float32Array(3 * tooMany) }, RangeError, "at most 1048576");
+    await bad({ scales: new Float32Array(tooMany) }, RangeError, "at most 1048576");
+    await bad({ orientations: new Float32Array(4 * tooMany) }, RangeError, "at most 1048576");
+
+    await bad({ shape: "torus" }, RangeError, "description.shape");
+    for (const shape of [undefined, null, 0]) {
+        await bad({ shape }, TypeError, "description.shape");
+    }
+    for (const field of ["positions", "scales", "colors"]) {
+        for (const value of [undefined, null, 1, "1"]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await bad({ orientations: 1 }, TypeError, "description.orientations");
+    await throws(() => renderer.create_markers(null), TypeError, "description");
+    await throws(() => renderer.create_markers(), TypeError, "description");
+
+    for (const unknown of [id + 1, id + 100]) {
+        await throws(() => renderer.update_markers(unknown, rowOfSpheres()), RangeError, `markers ${unknown}`);
+        await throws(() => renderer.remove_markers(unknown), RangeError, `markers ${unknown}`);
+    }
+    for (const value of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_markers(value, rowOfSpheres()), RangeError, "id");
+        await throws(() => renderer.remove_markers(value), RangeError, "id");
+    }
+    for (const value of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_markers(value, rowOfSpheres()), TypeError, "id");
+        await throws(() => renderer.remove_markers(value), TypeError, "id");
+    }
+    // Nothing was changed, and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+    renderer.remove_markers(id);
+    await throws(() => renderer.remove_markers(id), RangeError, "markers 0");
+    await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
+    check(renderer.create_markers(rowOfSpheres()) === 1);
+    await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
+}
+
+// Dropping a buffer does nothing on the web, its memory comes back only when
+// the JavaScript object is collected.
+async function renderer_destroys_replaced_marker_buffers() {
+    const renderer = await makeRenderer(4, 4);
+    const destroyed = [];
+    const destroy = GPUBuffer.prototype.destroy;
+    GPUBuffer.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    const taken = () => destroyed.splice(0);
+    const many = (count) => rowOfSpheres({ positions: new Float32Array(3 * count), colors: new Float32Array([1, 1, 1]) });
+
+    const id = renderer.create_markers(many(100));
+    renderer.update_markers(id, many(100));
+    check(same(taken(), []), "the buffer is written again");
+    renderer.update_markers(id, many(1000));
+    check(same(taken(), ["Marker Instance Buffer"]), "growth");
+    renderer.update_markers(id, many(10));
+    check(same(taken(), ["Marker Instance Buffer"]), "shrinking");
+    renderer.update_markers(id, many(0));
+    check(same(taken(), ["Marker Instance Buffer"]), "emptied");
+    renderer.update_markers(id, many(10));
+    check(same(taken(), []));
+    renderer.remove_markers(id);
+    check(same(taken(), ["Marker Instance Buffer"]), "removal");
+}
+
 const TEST_CASES = [
     module_exports_its_classes,
     point_i_has_the_voxelizer_interface,
@@ -1813,6 +1987,9 @@ const TEST_CASES = [
     renderer_grid_checks_arguments,
     renderer_draws_line_strips,
     renderer_line_strip_checks_arguments,
+    renderer_draws_markers,
+    renderer_marker_arguments_are_checked,
+    renderer_destroys_replaced_marker_buffers,
 ];
 
 process.exit(await main(TEST_CASES));

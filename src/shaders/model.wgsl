@@ -51,11 +51,47 @@ fn vs_main(
     return out;
 }
 
+// Markers (src/markers.rs): the unit mesh of a shape, scaled, turned and moved
+// by the instance. They have no texture.
+
+struct MarkerVertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+};
+
+struct MarkerInput {
+    @location(2) translation_scale: vec4<f32>,
+    @location(3) rotation: vec4<f32>,
+    @location(4) color: vec3<f32>,
+};
+
+@vertex
+fn vs_marker(
+    model: MarkerVertexInput,
+    marker: MarkerInput,
+) -> VertexOutput {
+    var out: VertexOutput;
+    out.color = marker.color;
+    let scaled = model.position * marker.translation_scale.w;
+    let world_position = rotate(marker.rotation, scaled) + marker.translation_scale.xyz;
+    out.clip_position = camera.view_proj * vec4<f32>(world_position, 1.0);
+    out.normal = rotate(marker.rotation, model.normal);
+    out.uv = vec2<f32>(0.0);
+    return out;
+}
+
+fn light_intensity(normal: vec3<f32>) -> f32 {
+    let intensity = max(dot(normalize(normal), normalize(light_direction)), minimum_light_intensity);
+    return smoothstep(0.2, 1.0, intensity);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let smooth_normal = normalize(in.normal);
-    var light_intensity = max(dot(smooth_normal, normalize(light_direction)), minimum_light_intensity);
-    light_intensity = smoothstep(0.2, 1.0, light_intensity);
     let texel = textureSample(asset_texture, asset_sampler, in.uv).rgb;
-    return vec4<f32>(in.color * texel * light_intensity, 1.0);
+    return vec4<f32>(in.color * texel * light_intensity(in.normal), 1.0);
+}
+
+@fragment
+fn fs_marker(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(in.color * light_intensity(in.normal), 1.0);
 }

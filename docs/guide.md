@@ -11,6 +11,7 @@
 - [Robots](#robots)
 - [Grids](#grids)
 - [Lines](#lines)
+- [Markers](#markers)
 - [Camera](#camera)
 
 ## The building blocks
@@ -35,7 +36,7 @@ A frame is made like this:
    (`set_asset_transform`).
 4. `render(camera_state, buffer)` draws the frame.
 
-Geometry, meshes, lines and settings can change any number of times between frames,
+Geometry, meshes, lines, markers and settings can change any number of times between frames,
 or without frames at all: every call hands its GPU writes over at once
 instead of holding them for the next frame.
 
@@ -198,6 +199,11 @@ renderer.set_asset_visibility(ids[1], false);
   specific format.
 - `shapes::tessellate(&geometry)` turns a URDF box, sphere, cylinder or capsule
   into a mesh.
+- `shapes::cone(radius, length)` and `shapes::arrow(radius, length)` give the
+  triangles of a cone and an arrow pointing to +Z, centered on the origin. The
+  head of an arrow is a cone of `radius` over `shapes::ARROW_HEAD_LENGTH_SHARE`
+  (0.35) of its length, the radius of its shaft is
+  `shapes::ARROW_SHAFT_RADIUS_SHARE` (0.4) of the head's.
 - `upload_texture(width, height, rgba)` and `set_asset_texture(id, Some(texture))`
   put a texture on a mesh with UV coordinates (Rust only).
 
@@ -309,6 +315,47 @@ renderer.remove_line_strip(path);
 - In JavaScript `points` and `colors` are a flat `Float32Array` (`3 * n`
   numbers, the fast path: a path of 100000 samples is one array, not 100000
   objects) or an array of `[x, y, z]` arrays.
+
+## Markers
+
+Many markers of one shape, such as goals, samples or waypoints, set in one
+call. A set is one buffer and one draw call, so thousands of markers cost
+little more than one asset instance, and changing them all is one upload.
+
+```rust
+let goals = renderer.create_markers(MarkersDescription {
+    shape: MarkerShape::Arrow,
+    positions: vec![[1.0, 0.0, 0.0], [2.0, 0.0, 1.0]], // world, Y up
+    scales: vec![0.5],                 // one for all, or one per marker
+    colors: vec![[1.0, 0.5, 0.0]],     // sRGB, one for all or one per marker
+    orientations: None,                // or a quaternion x, y, z, w per marker
+});
+renderer.update_markers(goals, other_description); // replaces everything
+renderer.remove_markers(goals);
+```
+
+| Field | Meaning |
+|---|---|
+| `shape` | `Sphere`, `Cube`, `Cone` or `Arrow`. Cones and arrows point along +X of their own frame |
+| `positions` | World coordinates of the centers, each finite, at most `MAX_MARKERS` (2^20). None draws nothing |
+| `scales` | In meters, finite and at least 0: the diameter of a sphere, the edge of a cube, both the base diameter and the length of a cone, the length of an arrow (its head is 0.4 of that across). One value or one per marker |
+| `colors` | sRGB, components in 0..1. One color or one per marker |
+| `orientations` | `None`, or one quaternion x, y, z, w per marker, which is normalized. Finite and not all zeros |
+
+- Markers are lit like meshes and hide and are hidden by everything else by
+  depth. They are drawn after the voxels and the meshes, before grids and lines.
+- Marker ids are apart from all other ids: markers and asset
+  instances do not affect each other. Ids count up from 0 and are never reused.
+- `update_markers` takes a whole description and uploads all markers, any
+  number up to the limit and any shape. To hide a set, update it to no markers
+  or remove it.
+- A description with a value that is not finite or out of range, a number of
+  scales or colors that is neither 1 nor the number of markers, another number
+  of orientations than of markers or too many markers panics in Rust
+  (`RangeError` in JavaScript, where nothing is changed). So does an id that
+  was removed or never made. `MarkersDescription::validate` tells why.
+- In JavaScript `positions`, `scales`, `colors` and `orientations` are flat
+  `Float32Array`s (`3 * n`, `n`, `3 * n` and `4 * n` numbers), or arrays.
 
 ## Camera
 

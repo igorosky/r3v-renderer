@@ -86,6 +86,23 @@ export interface LineDescription {
     depth_test: boolean;
 }
 
+/** Many markers of one shape, set in one call. `positions` are world
+ * coordinates, Y up: a flat `Float32Array` of `3 * n` numbers (or `n` arrays
+ * of 3 numbers), at most 2**20 markers, every coordinate finite. `scales` is
+ * the edge (cube), diameter (sphere, base of a cone, which is as long) or
+ * length (arrow) in meters, finite and at least 0. `colors` are sRGB,
+ * components between 0 and 1. `scales` and `colors` hold one value for all
+ * markers or one per marker. `orientations` hold a quaternion x, y, z, w per
+ * marker (normalized, not all zeros); without them no marker is turned. Cones
+ * and arrows point along +X before they are turned. */
+export interface MarkersDescription {
+    shape: "sphere" | "cube" | "cone" | "arrow";
+    positions: Float32Array | Vec3[];
+    scales: Float32Array | number[];
+    colors: Float32Array | Vec3[];
+    orientations?: Float32Array | Vec4[] | null;
+}
+
 export interface TerrainColoring {
     height_coloring_enabled?: boolean;
     relative_to_robot?: boolean;
