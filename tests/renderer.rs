@@ -857,6 +857,12 @@ fn textured_asset_shows_texture_texels() {
     assert!(r > 200 && g < 90 && b == 0, "left {:?}", [r, g, b]);
     assert!(g2 > 200 && r2 < 90 && b2 == 0, "right {:?}", [r2, g2, b2]);
 
+    // New geometry keeps the texture
+    renderer.update_asset(id, textured_quad(8.0, 7.0));
+    let [[b, g, r], [b2, g2, r2]] = halves(&mut renderer);
+    assert!(r > 200 && g < 90 && b == 0, "left {:?}", [r, g, b]);
+    assert!(g2 > 200 && r2 < 90 && b2 == 0, "right {:?}", [r2, g2, b2]);
+
     renderer.set_asset_texture(id, None);
     let [left, right] = halves(&mut renderer);
     assert_close(left, right);

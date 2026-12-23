@@ -235,7 +235,8 @@ renderer.set_asset_texture(ground, map);                      // null takes it o
   least 1 and at most `max_texture_dimension_2d` of the device, 8192 here.
   Anything else panics in Rust (`RangeError` in JavaScript, where nothing is
   changed).
-- An instance has one texture or none (white). Instances can share one. The color of the instance multiplies it.
+- An instance has one texture or none (white). Instances can share one. The
+  color of the instance multiplies it.
 - On a mesh the alpha of a texture is ignored: a transparent pixel of an image
   shows its color. How much an instance covers what is behind it is its
   [opacity](#transparency) alone, for the whole instance.
@@ -248,8 +249,8 @@ renderer.set_asset_texture(ground, map);                      // null takes it o
   along Z around the origin, with the top of the texture toward -Z and its left
   toward -X. It is not drawn from below. JavaScript only.
 - The texture is filtered linearly and repeats outside 0..1, so along an edge
-  of a rectangle up to half a texel of the opposite edge blends
-  in. There are no mipmaps: a large image seen small may shimmer.
+  of a rectangle up to half a texel of the opposite edge blends in. There are
+  no mipmaps: a large image seen small may shimmer.
 - Texture ids count up from 1 and are never reused. A removed or never returned
   id panics in Rust (`RangeError` in JavaScript). `remove_texture` frees the
   GPU memory, and the instances and billboards that had the texture are left
@@ -462,7 +463,7 @@ const labels = renderer.create_billboards({
 |---|---|
 | `texture` | A texture of `upload_texture`, or `None` |
 | `positions` | World coordinates of the centers, each finite, at most `MAX_BILLBOARDS` (`billboards::MAX_BILLBOARDS`, 2^16). None draws nothing |
-| `sizes` | Width and height, finite and at least 0. One pair or one per billboard |
+| `sizes` | Width and height, finite and at least 0. One pair or one per billboard. A side of 0 draws nothing |
 | `size_in_pixels` | True: pixels of the frame, the same at any distance. False: meters |
 | `uv_rects` | `u0 v0 u1 v1`, finite, `(0, 0)` the top left corner of the texture and `(u0, v0)` that of the billboard. None for the whole texture, one for all or one per billboard |
 | `colors` | sRGB, components in 0..1, multiplying the texture. One color or one per billboard |
@@ -475,6 +476,9 @@ const labels = renderer.create_billboards({
   opacity of the set, and is blended like everything
   [transparent](#transparency), also at opacity 1. Clear parts hide nothing.
   The alpha is not premultiplied, as `getImageData` gives it.
+- Even a fully opaque billboard writes no depth, so a transparent thing with a
+  nearer center but a surface behind the billboard (typically a voxel chunk of
+  a half transparent layer) tints it.
 - The texture is filtered linearly within the region: neighbors in an atlas do
   not bleed in, and the color of a clear texel does not show at the edge of an
   opaque one. A region beyond 0..1 repeats the texture, swapped corners mirror

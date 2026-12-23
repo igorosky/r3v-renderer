@@ -809,8 +809,8 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::remove_texture`: removes a texture, the instances and
-    /// billboards that have it are left without one. `RangeError` for a texture that does not exist
-    /// or was removed.
+    /// billboards that have it are left without one. `RangeError` for a texture
+    /// that does not exist or was removed.
     pub fn remove_texture(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] texture_id: JsValue,

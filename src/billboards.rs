@@ -138,7 +138,8 @@ pub(crate) struct BillboardInstance {
     opacity: f32,
 }
 
-/// The billboards of a valid `description` as the shader reads them.
+/// The billboards of a valid `description` as the shader reads them, without
+/// those that have a side of 0.
 fn encode(description: &BillboardsDescription) -> Vec<BillboardInstance> {
     let colors: Vec<[f32; 3]> = description
         .colors
@@ -163,13 +164,14 @@ fn encode(description: &BillboardsDescription) -> Vec<BillboardInstance> {
             color: colors[k.min(colors.len() - 1)],
             opacity: description.opacity,
         })
+        .filter(|billboard| !billboard.size.contains(&0.0))
         .collect()
 }
 
 struct Billboards {
     texture: usize,
     depth_test: bool,
-    /// None when the set draws nothing
+    /// Empty when the set draws nothing
     instances: Vec<BillboardInstance>,
 }
 
@@ -478,6 +480,21 @@ mod tests {
             };
             refused(billboards, "opacity must be between 0 and 1");
         }
+    }
+
+    #[test]
+    fn empty_billboards_are_not_encoded() {
+        let instances = encode(&BillboardsDescription {
+            sizes: vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0]],
+            ..description()
+        });
+        let positions: Vec<_> = instances.iter().map(|i| i.position).collect();
+        assert_eq!(positions, [[1.0, 2.0, 3.0]]);
+        let none = BillboardsDescription {
+            sizes: vec![[0.0; 2]],
+            ..description()
+        };
+        assert!(encode(&none).is_empty());
     }
 
     #[test]

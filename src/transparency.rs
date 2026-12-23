@@ -5,7 +5,8 @@
 //!
 //! Every frame the renderer adds what is transparent to a [`TransparentPass`],
 //! which sorts it and uploads the instances in that order. Neighbors that are
-//! drawn alike (instances of one mesh, markers of one shape) share a draw call.
+//! drawn alike (instances of one mesh, markers of one shape, billboards of one
+//! texture) share a draw call.
 
 use std::{cmp::Ordering, ops::Range};
 

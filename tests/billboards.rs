@@ -352,6 +352,28 @@ fn clear_texels_hide_nothing() {
     assert_within(right(&frame), [0, 255, 0]);
 }
 
+/// What is sorted after a clear billboard and lies behind its plane shows: the
+/// cube is nearer to the camera than the center of the billboard, so it is drawn
+/// later, but it is behind the billboard.
+#[test]
+fn clear_billboards_hide_nothing_drawn_after_them() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    renderer.create_markers(cube([0.0, 0.0, 0.5], RED, 0.5));
+    let alone = render(&mut renderer);
+    assert!(middle(&alone)[0] > 0);
+    let clear = renderer.upload_texture(1, 1, &[0; 4]);
+    renderer.create_billboards(BillboardsDescription {
+        texture: Some(clear),
+        ..billboard([3.0, 0.0, 1.0], 8.0, WHITE)
+    });
+    assert_eq!(
+        render(&mut renderer),
+        alone,
+        "clear texels changed the frame"
+    );
+}
+
 /// The color of a clear texel does not show at the edge of an opaque one: a
 /// canvas gives clear pixels as transparent black, which would darken the
 /// edges of the text drawn on it.

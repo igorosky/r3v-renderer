@@ -298,8 +298,8 @@ pub trait Renderer {
     /// with. Panics for a texture that was removed or never made.
     fn update_texture(&mut self, texture: Self::TextureId, rgba: &[u8]);
     /// Removes a texture. The instances and billboards that have it are left
-    /// without one, so white times their color. Panics for a texture that was removed or never
-    /// made.
+    /// without one, so white times their color. Panics for a texture that was
+    /// removed or never made.
     fn remove_texture(&mut self, texture: Self::TextureId);
     /// Puts a texture on an instance, `None` takes it off. The color of the
     /// instance multiplies it, its alpha is ignored.

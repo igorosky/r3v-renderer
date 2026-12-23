@@ -2358,8 +2358,18 @@ async function renderer_destroys_replaced_transparent_buffers() {
         return rowOfSpheres({ positions, colors: new Float32Array([1, 1, 1]), opacity: 0.5, ...fields });
     };
 
+    // All out of view
+    const billboards = (count) => ({
+        positions: new Float32Array(3 * count).fill(1000),
+        sizes: new Float32Array([1, 1]),
+        colors: new Float32Array([1, 1, 1]),
+        size_in_pixels: false,
+        depth_test: true,
+    });
+
     await recordingDestroyedBuffers(async (taken, made) => {
         const id = renderer.create_markers(many(3));
+        const labels = renderer.create_billboards(billboards(3));
         const assets = renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 3000);
         for (const asset of assets) {
             renderer.set_asset_transform(asset, new rr.Twist([1000, 0, 0]));
@@ -2380,6 +2390,9 @@ async function renderer_destroys_replaced_transparent_buffers() {
         }
         check(same(await shown(), few));
         check(same(taken(), ["Transparent Asset Buffer"]), "more instances");
+        renderer.update_billboards(labels, billboards(3000));
+        check(same(await shown(), few));
+        check(same(taken(), ["Billboard Buffer"]), "more billboards");
     });
 }
 
