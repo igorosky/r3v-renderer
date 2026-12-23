@@ -29,9 +29,10 @@ struct Colormap {
 var<uniform> colormap: Colormap;
 
 // One per geometry layer, bound with a dynamic offset: the flat color of a tinted layer, linear,
-// with 1 in w, or 0 in w for a layer colored by the colormap.
+// with 1 in w, or 0 in w for a layer colored by the colormap. The opacity is for fs_transparent only.
 struct LayerStyle {
     tint: vec4<f32>,
+    opacity: f32,
 };
 
 @group(2) @binding(0)
@@ -93,9 +94,18 @@ fn vs_main(
     return out;
 }
 
-@fragment
-fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+fn lit_color(in: VertexOutput) -> vec3<f32> {
     let smooth_normal = normalize(in.normal);
     let light_intensity = max(dot(smooth_normal, normalize(light_direction)), minimum_light_intensity);
-    return vec4<f32>(terrain_color(in) * light_intensity, 1.0);
+    return terrain_color(in) * light_intensity;
+}
+
+@fragment
+fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(lit_color(in), 1.0);
+}
+
+@fragment
+fn fs_transparent(in: VertexOutput) -> @location(0) vec4<f32> {
+    return vec4<f32>(lit_color(in), layer_style.opacity);
 }

@@ -207,3 +207,133 @@ fn layer_zero_is_the_default() {
     default.clear_geometry_layer(0);
     assert_eq!(render(&mut default), render(&mut renderer()));
 }
+
+/// The pixel as linear color.
+fn linear(pixel: [u8; 3]) -> [f32; 3] {
+    pixel.map(|channel| {
+        let c = f32::from(channel) / 255.0;
+        if c <= 0.04045 {
+            c / 12.92
+        } else {
+            ((c + 0.055) / 1.055).powf(2.4)
+        }
+    })
+}
+
+#[track_caller]
+fn assert_linear(actual: [u8; 3], expected: [f32; 3]) {
+    let actual = linear(actual);
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, e)| (a - e).abs() < 0.02),
+        "{actual:?}, expected {expected:?}"
+    );
+}
+
+/// `chunks` moved up by `y`.
+fn raised(mut chunks: Vec<TriangleChunk>, y: f32) -> Vec<TriangleChunk> {
+    for triangle in chunks.iter_mut().flat_map(|chunk| &mut chunk.triangles) {
+        for vertex in [&mut triangle.v0, &mut triangle.v1, &mut triangle.v2] {
+            vertex[1] += y;
+        }
+    }
+    chunks
+}
+
+const RED: [f32; 3] = [1.0, 0.0, 0.0];
+const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+
+#[test]
+fn layer_opacity_blends_voxels() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    renderer.update_geometry_layer(0, block(1.0, 0));
+    renderer.set_geometry_layer_color(0, Some(BLUE));
+    let below = middle(&render(&mut renderer));
+    renderer.update_geometry_layer(1, raised(block(1.0, 0), 1.0));
+    renderer.set_geometry_layer_color(1, Some(RED));
+    let above = middle(&render(&mut renderer));
+    assert!(below[2] > 150 && above[0] > 150, "{below:?} {above:?}");
+
+    renderer.set_geometry_layer_opacity(1, 0.5);
+    let mixed = middle(&render(&mut renderer));
+    let half = |k: usize| 0.5 * (linear(below)[k] + linear(above)[k]);
+    assert_linear(mixed, [half(0), half(1), half(2)]);
+    assert_eq!(renderer.drawn_chunks(), (2, 2));
+
+    // The colormap blends too, and tinting leaves the opacity alone
+    renderer.set_geometry_layer_color(1, None);
+    let colormap = middle(&render(&mut renderer));
+    assert_ne!(colormap, mixed);
+    assert!(colormap[2] > 100, "no blue behind: {colormap:?}");
+    renderer.set_geometry_layer_color(1, Some(RED));
+    assert_eq!(middle(&render(&mut renderer)), mixed);
+
+    // Clearing the layer keeps its opacity
+    renderer.clear_geometry_layer(1);
+    assert_eq!(middle(&render(&mut renderer)), below);
+    renderer.update_geometry_layer(1, raised(block(1.0, 0), 1.0));
+    assert_eq!(middle(&render(&mut renderer)), mixed);
+
+    renderer.set_geometry_layer_opacity(1, 1.0);
+    assert_eq!(middle(&render(&mut renderer)), above);
+}
+
+#[test]
+fn transparent_layers_blend_in_depth_order() {
+    let _gpu = gpu_lock();
+    // The near layer has the lower number, then the higher one
+    for near in [0, 1] {
+        for culling in [true, false] {
+            let mut renderer = renderer();
+            renderer.set_frustum_culling(culling);
+            renderer.update_geometry_layer(1 - near, block(1.0, 0));
+            renderer.update_geometry_layer(near, raised(block(1.0, 0), 1.0));
+            renderer.set_geometry_layer_color(near, Some(RED));
+            renderer.set_geometry_layer_color(1 - near, Some(BLUE));
+            let light = linear(middle(&render(&mut renderer)))[0];
+            for layer in 0..2 {
+                renderer.set_geometry_layer_opacity(layer, 0.5);
+            }
+            let frame = render(&mut renderer);
+            assert_linear(middle(&frame), [0.5 * light, 0.0, 0.25 * light]);
+        }
+    }
+}
+
+#[test]
+fn layer_of_opacity_zero_is_like_a_hidden_one() {
+    let _gpu = gpu_lock();
+    let mut renderer = two_blocks();
+    renderer.set_geometry_layer_visible(0, false);
+    let hidden = render(&mut renderer);
+    assert_eq!(renderer.drawn_chunks(), (1, 1));
+    renderer.set_geometry_layer_visible(0, true);
+    renderer.set_geometry_layer_opacity(0, 0.0);
+    assert_eq!(render(&mut renderer), hidden);
+    assert_eq!(renderer.drawn_chunks(), (1, 1));
+    // A transparent layer can be hidden, on its own or with all voxels
+    renderer.set_geometry_layer_opacity(0, 0.5);
+    assert_ne!(render(&mut renderer), hidden);
+    renderer.set_geometry_layer_visible(0, false);
+    assert_eq!(render(&mut renderer), hidden);
+    renderer.set_geometry_layer_visible(0, true);
+    renderer.set_environment_visible(false);
+    assert_eq!(middle(&render(&mut renderer)), BACKGROUND);
+}
+
+#[test]
+#[should_panic(expected = "opacity must be between 0 and 1, got 1.5")]
+fn layer_opacity_is_checked() {
+    let _gpu = gpu_lock();
+    renderer().set_geometry_layer_opacity(0, 1.5);
+}
+
+#[test]
+#[should_panic(expected = "geometry layer 64 is not below 64")]
+fn opacity_of_a_layer_beyond_the_maximum_is_refused() {
+    let _gpu = gpu_lock();
+    renderer().set_geometry_layer_opacity(64, 0.5);
+}

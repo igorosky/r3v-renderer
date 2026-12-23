@@ -7,8 +7,9 @@ use cgmath::Point3;
 use r3v_renderer::{
     Camera, Renderer, Tesselator,
     camera::OrbitCamera,
-    geometry::PointI,
+    geometry::{PointI, RealTriangle, RealTwist, Vector3D},
     lines::LineDescription,
+    mesh::Mesh,
     renderer::{
         DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring, WgpuAccelerated,
         WgpuAcceleratedConfiguration,
@@ -75,6 +76,7 @@ fn horizontal(height: f32, length: f32, colors: Vec<[f32; 3]>, width_px: f32) ->
         colors,
         width_px,
         depth_test: true,
+        opacity: 1.0,
     }
 }
 
@@ -198,6 +200,7 @@ fn lines_are_hidden_by_voxels_with_depth_test() {
         colors: vec![GREEN],
         width_px: 3.0,
         depth_test,
+        opacity: 1.0,
     };
     let strip = renderer.create_line_strip(behind(true));
     let hidden = render(&mut renderer, &camera);
@@ -274,6 +277,7 @@ fn strip_with_fewer_than_two_points_draws_nothing() {
             colors,
             width_px: 5.0,
             depth_test: false,
+            opacity: 1.0,
         });
         assert_eq!(render(&mut renderer, &camera), empty);
         renderer.remove_line_strip(strip);
@@ -290,7 +294,225 @@ fn strip_with_fewer_than_two_points_draws_nothing() {
             colors: vec![RED],
             width_px: 3.0,
             depth_test: true,
+            opacity: 1.0,
         },
     );
     assert_eq!(render(&mut renderer, &camera), empty);
+}
+
+const HALF: u8 = 188; // of a full channel in linear space, in sRGB
+const QUARTER: u8 = 137;
+
+#[track_caller]
+fn assert_within(actual: [u8; 3], expected: [u8; 3]) {
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, e)| a.abs_diff(*e) <= 3),
+        "{actual:?}, expected {expected:?}"
+    );
+}
+
+/// A square over the whole view of `front`, facing the camera at depth `z`,
+/// of an opacity. It is lit dimly, so its color does not count for much.
+fn pane(renderer: &mut WgpuAccelerated, z: f32, opacity: f32) -> u64 {
+    let [a, b, c, d] = [
+        [-9.0, -9.0, 0.0],
+        [9.0, -9.0, 0.0],
+        [9.0, 9.0, 0.0],
+        [-9.0, 9.0, 0.0],
+    ];
+    let triangles = [[a, b, c], [a, c, d]]
+        .map(|[v0, v1, v2]| RealTriangle { v0, v1, v2 })
+        .to_vec();
+    let id = renderer.upload_asset(
+        Mesh {
+            triangles,
+            uvs: None,
+        },
+        1,
+    )[0];
+    let mut transform = RealTwist::identity();
+    transform.linear = Vector3D { x: 0.0, y: 0.0, z };
+    renderer.set_asset_transform(id, transform);
+    renderer.set_asset_color(id, [0.0; 3]);
+    renderer.set_asset_opacity(id, opacity);
+    id
+}
+
+#[test]
+fn transparent_line_blends_once_wherever_its_segments_overlap() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let camera = front(5.0);
+    let row = SIZE / 2;
+    let y = row_height(row, 5.0);
+    let lit = |frame: &[u8]| -> Vec<[u8; 3]> {
+        (0..SIZE * SIZE)
+            .map(|k| pixel(frame, k % SIZE, k / SIZE))
+            .filter(|&pixel| pixel != BACKGROUND)
+            .collect()
+    };
+    let straight: Vec<[f32; 3]> = vec![[-1.5, y, 0.0], [1.5, y, 0.0]];
+    // Samples a small part of a pixel apart, each segment overlaps many others
+    let dense = (0..=2000)
+        .map(|k| [-1.5 + k as f32 * 1.5e-3, y, 0.0])
+        .collect();
+    // A robot that stood still at the start, on the way and at the end
+    let mut standing = vec![[-1.5, y, 0.0]; 50];
+    standing.extend([[0.0, y, 0.0]; 50]);
+    standing.extend([[1.5, y, 0.0]; 50]);
+    // The same in depth, where later segments are nearer
+    let towards = (0..=200)
+        .map(|k| [-1.5 + k as f32 * 1.5e-2, y, k as f32 * 1.0e-3])
+        .collect();
+    let id = renderer.create_line_strip(LineDescription {
+        opacity: 1.0,
+        ..horizontal(y, 3.0, vec![RED], 3.0)
+    });
+    let opaque = lit(&render(&mut renderer, &camera)).len();
+    assert!(opaque > 40, "{opaque} pixels");
+    for (name, points) in [
+        ("straight", straight),
+        ("dense", dense),
+        ("standing", standing),
+        ("towards", towards),
+    ] {
+        for depth_test in [true, false] {
+            let description = LineDescription {
+                points: points.clone(),
+                colors: vec![RED],
+                width_px: 3.0,
+                depth_test,
+                opacity: 0.5,
+            };
+            renderer.update_line_strip(id, description);
+            let pixels = lit(&render(&mut renderer, &camera));
+            assert!(
+                pixels.len().abs_diff(opaque) <= 4,
+                "{name}: {} pixels, {opaque} when opaque",
+                pixels.len()
+            );
+            for pixel in pixels {
+                assert!(
+                    pixel[0].abs_diff(HALF) <= 3 && pixel[1..] == [0, 0],
+                    "{name}: {pixel:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn transparent_line_has_no_gap_at_a_bend() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let camera = front(5.0);
+    let bent = |opacity| LineDescription {
+        points: vec![[-1.5, -1.0, 0.0], [0.0, 1.0, 0.0], [1.5, -1.0, 0.0]],
+        colors: vec![RED],
+        width_px: 5.0,
+        depth_test: true,
+        opacity,
+    };
+    let id = renderer.create_line_strip(bent(1.0));
+    let opaque = render(&mut renderer, &camera);
+    renderer.update_line_strip(id, bent(0.5));
+    let frame = render(&mut renderer, &camera);
+    // Rounding may decide otherwise for a pixel right on an edge
+    let mut different = 0;
+    for k in 0..SIZE * SIZE {
+        let (x, y) = (k % SIZE, k / SIZE);
+        let shown = pixel(&frame, x, y);
+        if (shown == BACKGROUND) != (pixel(&opaque, x, y) == BACKGROUND) {
+            different += 1;
+        } else if shown != BACKGROUND {
+            assert_within(shown, [HALF, 0, 0]);
+        }
+    }
+    assert!(
+        different <= 3,
+        "{different} pixels differ from the opaque strip"
+    );
+}
+
+#[test]
+fn transparent_lines_sort_with_transparent_assets() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let camera = front(5.0);
+    let row = SIZE / 2;
+    let line = |z: f32, opacity: f32, depth_test: bool| LineDescription {
+        points: vec![[-9.0, 0.0, z], [9.0, 0.0, z]],
+        colors: vec![RED],
+        width_px: 5.0,
+        depth_test,
+        opacity,
+    };
+    let id = renderer.create_line_strip(line(0.0, 1.0, true));
+    pane(&mut renderer, 1.0, 0.5);
+    let shown = |renderer: &mut WgpuAccelerated| {
+        let frame = render(renderer, &camera);
+        pixel(&frame, SIZE / 2, row)
+    };
+    // Behind the black pane, opaque and not
+    assert_within(shown(&mut renderer), [HALF, 0, 0]);
+    renderer.update_line_strip(id, line(0.0, 0.5, true));
+    assert_within(shown(&mut renderer), [QUARTER, 0, 0]);
+    // In front of it
+    renderer.update_line_strip(id, line(2.0, 0.5, true));
+    assert_within(shown(&mut renderer), [HALF, 0, 0]);
+    // Without a depth test it is over everything, wherever it is
+    renderer.update_line_strip(id, line(0.0, 1.0, false));
+    assert_within(shown(&mut renderer), [255, 0, 0]);
+    renderer.update_line_strip(id, line(0.0, 0.5, false));
+    assert_within(shown(&mut renderer), [HALF, 0, 0]);
+    renderer.update_line_strip(id, line(0.0, 0.0, false));
+    assert_within(shown(&mut renderer), BACKGROUND);
+}
+
+#[test]
+fn overlay_lines_blend_in_the_order_they_were_created() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let camera = front(5.0);
+    let overlay = |color, opacity| LineDescription {
+        points: vec![[-9.0, 0.0, 0.0], [9.0, 0.0, 0.0]],
+        colors: vec![color],
+        width_px: 5.0,
+        depth_test: false,
+        opacity,
+    };
+    renderer.create_line_strip(overlay(BLUE, 1.0));
+    renderer.create_line_strip(overlay(RED, 0.5));
+    let frame = render(&mut renderer, &camera);
+    let shown = pixel(&frame, SIZE / 2, SIZE / 2);
+    assert_within(shown, [HALF, 0, HALF]);
+    renderer.create_line_strip(overlay(GREEN, 1.0));
+    let frame = render(&mut renderer, &camera);
+    let shown = pixel(&frame, SIZE / 2, SIZE / 2);
+    assert_within(shown, [0, 255, 0]);
+}
+
+#[test]
+fn opaque_lines_keep_their_order_without_anything_transparent() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let camera = front(5.0);
+    let line = |color, depth_test| LineDescription {
+        depth_test,
+        ..horizontal(0.0, 20.0, vec![color], 5.0)
+    };
+    renderer.create_line_strip(line(GREEN, false));
+    renderer.create_line_strip(line(RED, true));
+    let frame = render(&mut renderer, &camera);
+    assert_within(pixel(&frame, SIZE / 2, SIZE / 2), [255, 0, 0]);
+    // Something transparent that is not drawn does not count
+    pane(&mut renderer, 1.0, 0.0);
+    assert_eq!(render(&mut renderer, &camera), frame);
+    // With something transparent the overlay is drawn last
+    pane(&mut renderer, -1.0, 0.5);
+    let frame = render(&mut renderer, &camera);
+    assert_within(pixel(&frame, SIZE / 2, SIZE / 2), [0, 255, 0]);
 }

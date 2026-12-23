@@ -10,8 +10,8 @@ use r3v_renderer::{
     geometry::{PointI, RealTriangle, RealTwist, Vector3D},
     mesh::Mesh,
     renderer::{
-        DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring, WgpuAccelerated,
-        WgpuAcceleratedConfiguration,
+        DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, MAX_TRANSPARENT_INSTANCES,
+        TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration,
     },
     tesselator::{CpuTesselator, CpuTesselatorConfiguration, CpuTesselatorContext},
 };
@@ -513,4 +513,296 @@ fn removed_asset_ids_are_never_reused() {
         removed.iter().all(|id| *id < next[0]),
         "{removed:?} and {next:?}"
     );
+}
+
+/// `linear` as an 8 bit sRGB channel.
+fn srgb(linear: f32) -> u8 {
+    let c = if linear <= 0.003_130_8 {
+        linear * 12.92
+    } else {
+        1.055 * linear.powf(1.0 / 2.4) - 0.055
+    };
+    (c * 255.0).round() as u8
+}
+
+/// The linear value of an 8 bit sRGB channel.
+fn linear(srgb: u8) -> f32 {
+    let c = f32::from(srgb) / 255.0;
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+#[track_caller]
+fn assert_within(actual: [u8; 3], expected: [u8; 3], tolerance: u8) {
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, e)| a.abs_diff(*e) <= tolerance),
+        "{actual:?}, expected {expected:?}"
+    );
+}
+
+/// One instance of a triangle over the whole view, `above` the top of the
+/// block, in a linear color.
+fn sheet(renderer: &mut WgpuAccelerated, above: f32, color: [f32; 3], opacity: f32) -> u64 {
+    let id = renderer.upload_asset(mesh(vec![covering()]), 1)[0];
+    renderer.set_asset_transform(id, moved(0.0, above, 0.0));
+    renderer.set_asset_color(id, color);
+    renderer.set_asset_opacity(id, opacity);
+    id
+}
+
+const WHITE: [f32; 3] = [1.0; 3];
+const BLACK: [f32; 3] = [0.0; 3];
+const RED: [f32; 3] = [1.0, 0.0, 0.0];
+const BLUE: [f32; 3] = [0.0, 0.0, 1.0];
+
+#[test]
+fn half_opaque_asset_blends_with_background() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    sheet(&mut renderer, 1.0, WHITE, 0.5);
+    let frame = render(&mut renderer);
+    // Half of white in linear space
+    assert_within(middle(&frame), [188; 3], 3);
+    // The frame itself stays opaque
+    assert!(frame.chunks(4).all(|pixel| pixel[3] == 255));
+}
+
+#[test]
+fn transparent_asset_shows_what_is_behind() {
+    let _gpu = gpu_lock();
+    let mut renderer = scene();
+    let voxels = middle(&render(&mut renderer));
+    // Darker than the voxels in one channel and brighter in the others
+    let asset = sheet(&mut renderer, 1.0, [0.0, 1.0, 0.6], 1.0);
+    let opaque = middle(&render(&mut renderer));
+    renderer.set_asset_opacity(asset, 0.5);
+    let mixed = middle(&render(&mut renderer));
+    for channel in 0..3 {
+        let (low, high) = (
+            voxels[channel].min(opaque[channel]),
+            voxels[channel].max(opaque[channel]),
+        );
+        assert!(
+            low < mixed[channel] && mixed[channel] < high,
+            "{mixed:?} between {voxels:?} and {opaque:?}"
+        );
+    }
+}
+
+#[test]
+fn transparent_assets_blend_in_depth_order() {
+    let _gpu = gpu_lock();
+    let near_first = {
+        let mut renderer = renderer();
+        sheet(&mut renderer, 2.0, RED, 0.5);
+        sheet(&mut renderer, 1.0, BLUE, 0.5);
+        middle(&render(&mut renderer))
+    };
+    let far_first = {
+        let mut renderer = renderer();
+        sheet(&mut renderer, 1.0, BLUE, 0.5);
+        sheet(&mut renderer, 2.0, RED, 0.5);
+        middle(&render(&mut renderer))
+    };
+    assert_eq!(near_first, far_first);
+    // Half of red over a quarter of blue
+    assert_within(near_first, [srgb(0.25), 0, srgb(0.5)], 3);
+}
+
+#[test]
+fn transparent_instances_of_one_asset_blend_in_depth_order() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(mesh(vec![covering()]), 3);
+    let colors = [RED, BLUE, [0.0, 1.0, 0.0]];
+    for (id, color) in ids.iter().zip(colors) {
+        renderer.set_asset_color(*id, color);
+        renderer.set_asset_opacity(*id, 0.5);
+    }
+    // Every order of depths: the nearest color is half of the pixel
+    for nearest in 0..3 {
+        for (k, id) in ids.iter().enumerate() {
+            let above = [3.0, 2.0, 1.0][(k + 3 - nearest) % 3];
+            renderer.set_asset_transform(*id, moved(0.0, above, 0.0));
+        }
+        let mut expected = [0.0; 3];
+        for (rank, share) in [0.5, 0.25, 0.125].into_iter().enumerate() {
+            for (channel, value) in expected.iter_mut().zip(colors[(nearest + rank) % 3]) {
+                *channel += share * value;
+            }
+        }
+        let [r, g, b] = expected.map(srgb);
+        assert_within(middle(&render(&mut renderer)), [b, g, r], 3);
+    }
+}
+
+#[test]
+fn opacity_one_renders_as_before() {
+    let _gpu = gpu_lock();
+    let mut renderer = scene();
+    let first = sheet(&mut renderer, -1.0, RED, 1.0);
+    let before = {
+        let mut untouched = scene();
+        let id = untouched.upload_asset(mesh(vec![covering()]), 1)[0];
+        untouched.set_asset_transform(id, moved(0.0, -1.0, 0.0));
+        untouched.set_asset_color(id, RED);
+        render(&mut untouched)
+    };
+    assert_ne!(before, render(&mut scene()), "the asset is not in view");
+    assert_eq!(render(&mut renderer), before);
+    // Also on the way back from a transparent frame
+    renderer.set_asset_opacity(first, 0.5);
+    renderer.set_geometry_layer_opacity(0, 0.5);
+    assert_ne!(render(&mut renderer), before);
+    renderer.set_asset_opacity(first, 1.0);
+    renderer.set_geometry_layer_opacity(0, 1.0);
+    assert_eq!(render(&mut renderer), before);
+}
+
+#[test]
+fn transparent_assets_do_not_hide_voxels_behind_them() {
+    let _gpu = gpu_lock();
+    let mut renderer = scene();
+    let voxels = middle(&render(&mut renderer));
+    let half_voxels = voxels.map(|channel| srgb(linear(channel) * 0.5));
+    let glass = sheet(&mut renderer, 2.0, BLACK, 0.5);
+    assert_within(middle(&render(&mut renderer)), half_voxels, 2);
+
+    // The same for assets behind it that were uploaded later
+    renderer.set_environment_visible(false);
+    let opaque = sheet(&mut renderer, 1.0, RED, 1.0);
+    assert_within(middle(&render(&mut renderer)), [0, 0, srgb(0.5)], 3);
+    renderer.remove_asset(opaque);
+    sheet(&mut renderer, 1.0, RED, 0.5);
+    assert_within(middle(&render(&mut renderer)), [0, 0, srgb(0.25)], 3);
+    renderer.remove_asset(glass);
+    assert_within(middle(&render(&mut renderer)), [0, 0, srgb(0.5)], 3);
+}
+
+/// The order goes by the origins, which can be wrong for the surfaces. Those
+/// behind still have to show: transparent things write no depth.
+#[test]
+fn transparent_assets_drawn_in_the_wrong_order_all_show() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // A sheet far from its origin: the lower one has the nearer origin
+    let mut low = covering();
+    for vertex in [&mut low.v0, &mut low.v1, &mut low.v2] {
+        vertex[1] -= 5.0;
+    }
+    let ids = renderer.upload_asset(mesh(vec![low]), 1);
+    renderer.set_asset_transform(ids[0], moved(0.0, 4.0, 0.0));
+    renderer.set_asset_color(ids[0], BLUE);
+    renderer.set_asset_opacity(ids[0], 0.5);
+    sheet(&mut renderer, 1.0, RED, 0.5);
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(b > 100 && g == 0 && r > 100, "{:?}", [b, g, r]);
+}
+
+#[test]
+fn opaque_things_hide_transparent_assets_behind_them() {
+    let _gpu = gpu_lock();
+    let mut renderer = scene();
+    let before = middle(&render(&mut renderer));
+    sheet(&mut renderer, -6.0, WHITE, 0.5);
+    assert_eq!(middle(&render(&mut renderer)), before);
+}
+
+#[test]
+fn asset_of_opacity_zero_draws_nothing() {
+    let _gpu = gpu_lock();
+    let mut renderer = scene();
+    let before = render(&mut renderer);
+    let id = sheet(&mut renderer, 1.0, WHITE, 0.0);
+    assert_eq!(render(&mut renderer), before);
+    // Hidden is hidden at any opacity
+    renderer.set_asset_opacity(id, 0.5);
+    renderer.set_asset_visibility(id, false);
+    assert_eq!(render(&mut renderer), before);
+    renderer.set_asset_visibility(id, true);
+    assert_ne!(render(&mut renderer), before);
+}
+
+#[test]
+fn opacity_stays_with_its_instance() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // Removing it moves the instances after it to other slots
+    let removed = renderer.upload_asset(mesh(vec![covering()]), 8);
+    for id in &removed {
+        renderer.set_asset_visibility(*id, false);
+        renderer.set_asset_opacity(*id, 0.1);
+    }
+    let id = sheet(&mut renderer, 0.0, WHITE, 0.5);
+    renderer.remove_asset(removed[0]);
+    assert_within(middle(&render(&mut renderer)), [188; 3], 3);
+    renderer.update_asset(id, mesh(vec![covering()]));
+    assert_within(middle(&render(&mut renderer)), [188; 3], 3);
+    // New instances are opaque, also in slots that were used before
+    renderer.remove_asset(id);
+    renderer.upload_asset(mesh(vec![covering()]), 1);
+    assert_within(middle(&render(&mut renderer)), [255; 3], 3);
+}
+
+#[test]
+fn transparent_assets_keep_their_textures() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let red = renderer.upload_texture(1, 1, &[255, 0, 0, 255]);
+    let blue = renderer.upload_texture(1, 1, &[0, 0, 255, 255]);
+    let ids = renderer.upload_asset(mesh(vec![covering()]), 2);
+    for (id, texture, above) in [(ids[0], red, 2.0), (ids[1], blue, 1.0)] {
+        renderer.set_asset_texture(id, Some(texture));
+        renderer.set_asset_opacity(id, 0.5);
+        renderer.set_asset_transform(id, moved(0.0, above, 0.0));
+    }
+    let expected = [srgb(0.25), 0, srgb(0.5)];
+    assert_within(middle(&render(&mut renderer)), expected, 3);
+}
+
+#[test]
+fn transparent_sort_cap_is_documented_and_safe() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let count = 70_000;
+    assert_eq!(MAX_TRANSPARENT_INSTANCES, 65_536);
+    assert!(count > MAX_TRANSPARENT_INSTANCES);
+    // Triangles over a few pixels in the middle, one below the other
+    let small = flat_triangle([[1.0, 2.0], [3.0, 2.0], [2.0, 0.0]]);
+    let ids = renderer.upload_asset(mesh(vec![small]), count);
+    for (k, id) in ids.iter().enumerate() {
+        renderer.set_asset_opacity(*id, 0.5);
+        renderer.set_asset_color(*id, BLUE);
+        renderer.set_asset_transform(*id, moved(0.0, -1.0 - k as f32 * 1.0e-3, 0.0));
+    }
+    sheet(&mut renderer, 1.0, RED, 0.5);
+    // The nearest ones are sorted: half of red over half of the blue ones,
+    // which add up to blue
+    let frame = render(&mut renderer);
+    assert_within(middle(&frame), [srgb(0.5), 0, srgb(0.5)], 3);
+}
+
+#[test]
+#[should_panic(expected = "opacity must be between 0 and 1, got NaN")]
+fn asset_opacity_is_checked() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(mesh(vec![covering()]), 1);
+    renderer.set_asset_opacity(ids[0], f32::NAN);
+}
+
+#[test]
+#[should_panic(expected = "asset instance 0 does not exist")]
+fn opacity_of_a_removed_instance_can_not_be_set() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(mesh(vec![covering()]), 1);
+    renderer.remove_asset(ids[0]);
+    renderer.set_asset_opacity(ids[0], 0.5);
 }

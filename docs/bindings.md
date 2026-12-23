@@ -106,17 +106,22 @@ Differences from the other languages:
   and `set_geometry_layer_color(layer, [r, g, b] | null)`. A layer is an
   integer from 0 to 63, anything else is a `RangeError` (a `TypeError` for a
   non number), and so is a color component outside 0..1.
+- Opacity (see the [guide](guide.md#transparency)) is JavaScript and Rust only so
+  far: `set_asset_opacity(instance_id, opacity)`,
+  `set_geometry_layer_opacity(layer, opacity)` and `opacity` in the descriptions
+  of line strips and markers, where it is 1 when left out. A value outside 0..1
+  or NaN is a `RangeError` (nothing is changed), a non number a `TypeError`.
 - Removing and updating assets (see the
   [guide](guide.md#removing-and-updating)) is JavaScript and Rust only so far:
   `remove_asset(instance_id)` and `update_asset(instance_id, mesh)`. An id that
   was removed or never returned by `upload_asset` is a `RangeError` (nothing is
-  changed), here and in `set_asset_transform`, `set_asset_visibility` and
-  `set_asset_color`.
+  changed), here and in `set_asset_transform`, `set_asset_visibility`,
+  `set_asset_color` and `set_asset_opacity`.
 - Line strips (see the [guide](guide.md#lines)) are JavaScript and Rust only so
   far: `create_line_strip(description)` returns an id,
   `update_line_strip(id, description)` and `remove_line_strip(id)`. The
-  description is `{ points, colors, width_px, depth_test }`, every field
-  required. `points` and `colors` are a flat `Float32Array` (the fast path for
+  description is `{ points, colors, width_px, depth_test, opacity }`, only
+  `opacity` may be left out. `points` and `colors` are a flat `Float32Array` (the fast path for
   long paths) or an array of `[x, y, z]` arrays. A non finite coordinate, a
   number of colors that is neither 1 nor the number of points, a color
   component outside 0..1, a width outside 1 to 32, more than 2^20 points, a
@@ -126,9 +131,9 @@ Differences from the other languages:
 - Markers (see the [guide](guide.md#markers)) are JavaScript and Rust only so
   far: `create_markers(description)` returns an id,
   `update_markers(id, description)` and `remove_markers(id)`. The description
-  is `{ shape, positions, scales, colors, orientations }`, where `shape` is
-  `"sphere"`, `"cube"`, `"cone"` or `"arrow"` and only `orientations` may be
-  left out. The others are flat `Float32Array`s (`3 * n`, `n` or 1, `3 * n` or
+  is `{ shape, positions, scales, colors, orientations, opacity }`, where `shape`
+  is `"sphere"`, `"cube"`, `"cone"` or `"arrow"` and only `orientations` and
+  `opacity` may be left out. The others are flat `Float32Array`s (`3 * n`, `n` or 1, `3 * n` or
   3, `4 * n` numbers) or arrays of numbers (`scales`) and of arrays. An unknown
   shape, a length that does not fit, a value that is not finite or out of
   range, more than 2^20 markers and an unknown or removed id are a `RangeError`

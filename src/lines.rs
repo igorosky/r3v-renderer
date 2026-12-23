@@ -11,7 +11,10 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
-use crate::wgpu_utils::{destroy_buffer, srgb_to_linear};
+use crate::{
+    transparency::{center, check_opacity, is_transparent},
+    wgpu_utils::{color_target, depth_state, destroy_buffer, srgb_to_linear},
+};
 
 /// Most points one strip can have. A strip with more is rejected.
 pub const MAX_LINE_POINTS: usize = 1 << 20;
@@ -35,8 +38,13 @@ pub struct LineDescription {
     pub width_px: f32,
     /// True: the voxels and the meshes in front of the strip hide it (and
     /// strips hide each other by depth). False: it is drawn over everything
-    /// drawn before it, in the order the strips were created.
+    /// drawn before it, in the order the strips were created. That includes
+    /// everything transparent.
     pub depth_test: bool,
+    /// How much the strip covers what is behind it: 1 is opaque, 0 draws
+    /// nothing. Below 1 it is blended, once wherever consecutive segments
+    /// overlap.
+    pub opacity: f32,
 }
 
 impl LineDescription {
@@ -79,7 +87,7 @@ impl LineDescription {
                 self.width_px
             ));
         }
-        Ok(())
+        check_opacity(self.opacity)
     }
 }
 
@@ -131,16 +139,32 @@ struct Strip {
     points: usize,
     width_px: f32,
     depth_test: bool,
-    /// `[width_px, 0, 0, 0]`
+    opacity: f32,
+    /// The middle of the box around the points, which a transparent strip is
+    /// sorted by
+    center: [f32; 3],
+    /// `[width_px, opacity, 0, 0]`
     style_buffer: wgpu::Buffer,
     /// The frame size and `style_buffer`
     bind_group: wgpu::BindGroup,
+}
+
+impl Strip {
+    fn is_transparent(&self) -> bool {
+        is_transparent(self.opacity)
+    }
+
+    fn style(&self) -> [f32; 4] {
+        [self.width_px, self.opacity, 0.0, 0.0]
+    }
 }
 
 /// The line strips of a renderer.
 pub(crate) struct LineBatch {
     depth_pipeline: wgpu::RenderPipeline,
     overlay_pipeline: wgpu::RenderPipeline,
+    transparent_depth_pipeline: wgpu::RenderPipeline,
+    transparent_overlay_pipeline: wgpu::RenderPipeline,
     style_layout: wgpu::BindGroupLayout,
     /// The frame size in pixels, as `[width, height, 0, 0]`
     viewport_buffer: wgpu::Buffer,
@@ -155,6 +179,7 @@ fn pipeline(
     shader: &wgpu::ShaderModule,
     color_format: wgpu::TextureFormat,
     depth_test: bool,
+    transparent: bool,
 ) -> wgpu::RenderPipeline {
     // A segment is an instance: its start from the points of the buffer and
     // its end from the same buffer one point on
@@ -174,50 +199,56 @@ fn pipeline(
     };
     let start = attributes(0);
     let end = attributes(2);
+    // A transparent segment also needs the start of the one before it
+    let previous = wgpu::vertex_attr_array![4 => Float32x3];
     let buffer = |attributes| wgpu::VertexBufferLayout {
         array_stride: POINT_STRIDE,
         step_mode: wgpu::VertexStepMode::Instance,
         attributes,
     };
+    let mut buffers = vec![Some(buffer(&start)), Some(buffer(&end))];
+    if transparent {
+        buffers.push(Some(buffer(&previous)));
+    }
+    let mut depth_stencil = depth_state(transparent);
+    if !depth_test && let Some(state) = &mut depth_stencil {
+        state.depth_write_enabled = Some(false);
+        state.depth_compare = Some(wgpu::CompareFunction::Always);
+    }
     device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-        label: Some(if depth_test {
-            "Line Depth Render Pipeline"
-        } else {
-            "Line Overlay Render Pipeline"
+        label: Some(match (depth_test, transparent) {
+            (true, false) => "Line Depth Render Pipeline",
+            (false, false) => "Line Overlay Render Pipeline",
+            (true, true) => "Transparent Line Depth Render Pipeline",
+            (false, true) => "Transparent Line Overlay Render Pipeline",
         }),
         layout: Some(layout),
         vertex: wgpu::VertexState {
             module: shader,
-            entry_point: Some("vs_main"),
+            entry_point: Some(if transparent {
+                "vs_transparent"
+            } else {
+                "vs_main"
+            }),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            buffers: &[Some(buffer(&start)), Some(buffer(&end))],
+            buffers: &buffers,
         },
         fragment: Some(wgpu::FragmentState {
             module: shader,
-            entry_point: Some("fs_main"),
+            entry_point: Some(if transparent {
+                "fs_transparent"
+            } else {
+                "fs_main"
+            }),
             compilation_options: wgpu::PipelineCompilationOptions::default(),
-            targets: &[Some(wgpu::ColorTargetState {
-                format: color_format,
-                blend: Some(wgpu::BlendState::REPLACE),
-                write_mask: wgpu::ColorWrites::ALL,
-            })],
+            targets: &[color_target(color_format, transparent)],
         }),
         // Quads face the camera whichever way their corners wind
         primitive: wgpu::PrimitiveState {
             cull_mode: None,
             ..Default::default()
         },
-        depth_stencil: Some(wgpu::DepthStencilState {
-            format: wgpu::TextureFormat::Depth32Float,
-            depth_write_enabled: Some(depth_test),
-            depth_compare: Some(if depth_test {
-                wgpu::CompareFunction::Less
-            } else {
-                wgpu::CompareFunction::Always
-            }),
-            stencil: wgpu::StencilState::default(),
-            bias: wgpu::DepthBiasState::default(),
-        }),
+        depth_stencil,
         multisample: wgpu::MultisampleState::default(),
         multiview_mask: None,
         cache: None,
@@ -227,7 +258,7 @@ fn pipeline(
 fn uniform_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
     wgpu::BindGroupLayoutEntry {
         binding,
-        visibility: wgpu::ShaderStages::VERTEX,
+        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
         ty: wgpu::BindingType::Buffer {
             ty: wgpu::BufferBindingType::Uniform,
             has_dynamic_offset: false,
@@ -264,9 +295,21 @@ impl LineBatch {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
+        let pipeline = |depth_test, transparent| {
+            pipeline(
+                device,
+                &layout,
+                &shader,
+                color_format,
+                depth_test,
+                transparent,
+            )
+        };
         Self {
-            depth_pipeline: pipeline(device, &layout, &shader, color_format, true),
-            overlay_pipeline: pipeline(device, &layout, &shader, color_format, false),
+            depth_pipeline: pipeline(true, false),
+            overlay_pipeline: pipeline(false, false),
+            transparent_depth_pipeline: pipeline(true, true),
+            transparent_overlay_pipeline: pipeline(false, true),
             style_layout,
             viewport_buffer,
             viewport: [0; 2],
@@ -289,11 +332,15 @@ impl LineBatch {
         );
     }
 
-    /// The style buffer of a strip of `width_px`, and the bind group with it.
-    fn style(&self, device: &wgpu::Device, width_px: f32) -> (wgpu::Buffer, wgpu::BindGroup) {
+    /// A buffer with the `style` of a strip, and the bind group with it.
+    fn bind_style(
+        &self,
+        device: &wgpu::Device,
+        style: [f32; 4],
+    ) -> (wgpu::Buffer, wgpu::BindGroup) {
         let style_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Line Style Buffer"),
-            contents: bytemuck::bytes_of(&[width_px, 0.0, 0.0, 0.0]),
+            contents: bytemuck::bytes_of(&style),
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -323,13 +370,18 @@ impl LineBatch {
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
-        let (style_buffer, bind_group) = self.style(device, description.width_px);
+        let (style_buffer, bind_group) = self.bind_style(
+            device,
+            [description.width_px, description.opacity, 0.0, 0.0],
+        );
         let mut strip = Strip {
             buffer: None,
             capacity: 0,
             points: 0,
             width_px: description.width_px,
             depth_test: description.depth_test,
+            opacity: description.opacity,
+            center: center(&description.points),
             style_buffer,
             bind_group,
         };
@@ -348,15 +400,14 @@ impl LineBatch {
         description: &LineDescription,
     ) {
         let strip = self.strips.get_mut(&id).expect("the caller checked the id");
-        if strip.width_px != description.width_px {
-            queue.write_buffer(
-                &strip.style_buffer,
-                0,
-                bytemuck::bytes_of(&[description.width_px, 0.0, 0.0, 0.0]),
-            );
-            strip.width_px = description.width_px;
+        let style = strip.style();
+        strip.width_px = description.width_px;
+        strip.opacity = description.opacity;
+        if strip.style() != style {
+            queue.write_buffer(&strip.style_buffer, 0, bytemuck::bytes_of(&strip.style()));
         }
         strip.depth_test = description.depth_test;
+        strip.center = center(&description.points);
         Self::upload(device, queue, strip, &encode(description));
     }
 
@@ -410,32 +461,105 @@ impl LineBatch {
         self.strips.contains_key(&id)
     }
 
-    /// Draws every strip with 2 points or more, in the order they were made.
-    pub(crate) fn draw(
+    /// The strips that are sorted with everything else transparent: their ids
+    /// and centers.
+    pub(crate) fn transparent_strips(&self) -> impl Iterator<Item = (u64, [f32; 3])> {
+        self.strips
+            .iter()
+            .filter(|(_, strip)| strip.depth_test && strip.is_transparent() && strip.points > 0)
+            .map(|(&id, strip)| (id, strip.center))
+    }
+
+    /// Whether a strip without a depth test is transparent.
+    pub(crate) fn has_transparent_overlay(&self) -> bool {
+        self.strips
+            .values()
+            .any(|strip| !strip.depth_test && strip.is_transparent() && strip.points > 0)
+    }
+
+    /// Draws the opaque strips, those without a depth test only when
+    /// `overlays` says so.
+    pub(crate) fn draw_opaque(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_bind_group: &wgpu::BindGroup,
+        overlays: bool,
+    ) {
+        let strips = self
+            .strips
+            .values()
+            .filter(|strip| strip.opacity >= 1.0 && (strip.depth_test || overlays));
+        self.draw(pass, camera_bind_group, strips);
+    }
+
+    /// Draws the strips without a depth test, opaque and transparent ones.
+    pub(crate) fn draw_overlays(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         camera_bind_group: &wgpu::BindGroup,
     ) {
+        let strips = self
+            .strips
+            .values()
+            .filter(|strip| strip.opacity > 0.0 && !strip.depth_test);
+        self.draw(pass, camera_bind_group, strips);
+    }
+
+    /// Draws the strip `id` of `transparent_strips`.
+    pub(crate) fn draw_strip(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_bind_group: &wgpu::BindGroup,
+        id: u64,
+    ) {
+        self.draw(pass, camera_bind_group, self.strips.get(&id));
+    }
+
+    /// Draws those of `strips` with 2 points or more, in that order.
+    fn draw<'a>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_bind_group: &wgpu::BindGroup,
+        strips: impl IntoIterator<Item = &'a Strip>,
+    ) {
         let mut pipeline = None;
-        for strip in self.strips.values() {
+        for strip in strips {
             let Some(buffer) = &strip.buffer else {
                 continue;
             };
-            if pipeline != Some(strip.depth_test) {
-                pass.set_pipeline(if strip.depth_test {
-                    &self.depth_pipeline
-                } else {
-                    &self.overlay_pipeline
+            let transparent = strip.is_transparent();
+            if pipeline != Some((strip.depth_test, transparent)) {
+                pass.set_pipeline(match (strip.depth_test, transparent) {
+                    (true, false) => &self.depth_pipeline,
+                    (false, false) => &self.overlay_pipeline,
+                    (true, true) => &self.transparent_depth_pipeline,
+                    (false, true) => &self.transparent_overlay_pipeline,
                 });
                 pass.set_bind_group(0, camera_bind_group, &[]);
-                pipeline = Some(strip.depth_test);
+                pipeline = Some((strip.depth_test, transparent));
             }
             pass.set_bind_group(1, &strip.bind_group, &[]);
-            let used = strip.points as wgpu::BufferAddress * POINT_STRIDE;
-            pass.set_vertex_buffer(0, buffer.slice(..used));
-            pass.set_vertex_buffer(1, buffer.slice(POINT_STRIDE..used));
-            // Two triangles of a quad for each of the segments
-            pass.draw(0..6, 0..strip.points as u32 - 1);
+            // The points from the one numbered `first` on
+            let points = |first: wgpu::BufferAddress| {
+                buffer
+                    .slice(first * POINT_STRIDE..strip.points as wgpu::BufferAddress * POINT_STRIDE)
+            };
+            let segments = strip.points as u32 - 1;
+            pass.set_vertex_buffer(0, points(0));
+            pass.set_vertex_buffer(1, points(1));
+            if !transparent {
+                // Two triangles of a quad for each of the segments
+                pass.draw(0..6, 0..segments);
+                continue;
+            }
+            // The first segment has none before it, which its vertices tell
+            pass.set_vertex_buffer(2, points(0));
+            pass.draw(6..12, 0..1);
+            if segments > 1 {
+                pass.set_vertex_buffer(0, points(1));
+                pass.set_vertex_buffer(1, points(2));
+                pass.draw(0..6, 0..segments - 1);
+            }
         }
     }
 }
@@ -450,6 +574,7 @@ mod tests {
             colors: vec![[0.0; 3]],
             width_px: 2.0,
             depth_test: true,
+            opacity: 1.0,
         }
     }
 
@@ -531,6 +656,19 @@ mod tests {
                     ..description()
                 },
                 "line width must be between 1 and 32 pixels",
+            );
+        }
+    }
+
+    #[test]
+    fn line_opacity_is_checked() {
+        for opacity in [-0.1, 1.1, f32::NAN] {
+            refused(
+                LineDescription {
+                    opacity,
+                    ..description()
+                },
+                "opacity must be between 0 and 1",
             );
         }
     }

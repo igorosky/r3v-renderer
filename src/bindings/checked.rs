@@ -15,7 +15,10 @@ use crate::{
 };
 
 #[cfg(feature = "js")]
-use crate::{lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS};
+use crate::{
+    lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS,
+    transparency::check_opacity,
+};
 
 /// Bytes per pixel of a rendered frame.
 const PIXEL_SIZE: usize = 4;
@@ -403,6 +406,14 @@ impl CheckedRenderer {
     }
 
     #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_opacity(&mut self, layer: u64, opacity: f32) -> Result<()> {
+        let layer = Self::check_layer(layer)?;
+        check_opacity(opacity).map_err(Error::invalid_argument)?;
+        self.renderer.set_geometry_layer_opacity(layer, opacity);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
     pub(crate) fn set_environment_visible(&mut self, visible: bool) {
         self.renderer.set_environment_visible(visible);
     }
@@ -493,6 +504,14 @@ impl CheckedRenderer {
             )));
         }
         self.renderer.set_asset_color(instance_id, color);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_asset_opacity(&mut self, instance_id: u64, opacity: f32) -> Result<()> {
+        self.check_instance(instance_id)?;
+        check_opacity(opacity).map_err(Error::invalid_argument)?;
+        self.renderer.set_asset_opacity(instance_id, opacity);
         Ok(())
     }
 

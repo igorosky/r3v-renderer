@@ -11,8 +11,12 @@ use wgpu::util::DeviceExt;
 
 use crate::{
     geometry::{RealTriangle, Vertex},
+    renderer::MAX_TRANSPARENT_INSTANCES,
     shapes,
-    wgpu_utils::{BASIC_VERTEX_BUFFER_LAYOUT, destroy_buffer, srgb_to_linear},
+    transparency::{TransparentPass, center, check_opacity, is_transparent},
+    wgpu_utils::{
+        BASIC_VERTEX_BUFFER_LAYOUT, color_target, depth_state, destroy_buffer, srgb_to_linear,
+    },
 };
 
 /// Most markers one set can have. A set with more is rejected.
@@ -82,11 +86,15 @@ pub struct MarkersDescription {
     /// The rotation of each marker as a quaternion x, y, z, w, which is
     /// normalized. Finite and not all zeros. `None` turns none.
     pub orientations: Option<Vec<[f32; 4]>>,
+    /// How much the markers cover what is behind them: 1 is opaque, 0 draws
+    /// nothing. Below 1 they are blended, the farthest from the camera first.
+    pub opacity: f32,
 }
 
 impl MarkersDescription {
     /// Why the renderer would refuse this description, if it would.
     pub fn validate(&self) -> Result<(), String> {
+        check_opacity(self.opacity)?;
         let count = self.positions.len();
         if count > MAX_MARKERS {
             return Err(format!(
@@ -160,13 +168,14 @@ impl MarkersDescription {
 /// A marker as the shader reads it.
 #[repr(C)]
 #[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
-struct MarkerInstance {
-    position: [f32; 3],
+pub(crate) struct MarkerInstance {
+    pub position: [f32; 3],
     scale: f32,
     /// Unit quaternion
     rotation: [f32; 4],
     /// Linear
     color: [f32; 3],
+    opacity: f32,
 }
 
 const INSTANCE_STRIDE: wgpu::BufferAddress =
@@ -207,6 +216,7 @@ fn encode(description: &MarkersDescription) -> Vec<MarkerInstance> {
                 .as_ref()
                 .map_or([0.0, 0.0, 0.0, 1.0], |all| normalized(all[k])),
             color: colors[k.min(colors.len() - 1)],
+            opacity: description.opacity,
         })
         .collect()
 }
@@ -217,11 +227,19 @@ struct Markers {
     buffer: Option<wgpu::Buffer>,
     capacity: usize,
     count: usize,
+    opacity: f32,
+    /// The middle of the box around the positions, which a transparent set
+    /// drawn as a whole is sorted by
+    center: [f32; 3],
+    /// The markers once more when they may have to be sorted one by one: the
+    /// set is transparent and not too large for that
+    sortable: Vec<MarkerInstance>,
 }
 
 /// The marker sets of a renderer.
 pub(crate) struct MarkerBatch {
     pipeline: wgpu::RenderPipeline,
+    transparent_pipeline: wgpu::RenderPipeline,
     /// The unit meshes of all shapes, in the order of `MarkerShape::ALL`
     shape_buffer: wgpu::Buffer,
     shape_vertices: [Range<u32>; MarkerShape::ALL.len()],
@@ -246,52 +264,52 @@ impl MarkerBatch {
             label: Some("Marker Shader"),
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model.wgsl").into()),
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Marker Render Pipeline"),
-            layout: Some(&layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_marker"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(BASIC_VERTEX_BUFFER_LAYOUT),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: INSTANCE_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            2 => Float32x4, // position, scale
-                            3 => Float32x4, // rotation
-                            4 => Float32x3, // color
-                        ],
+        let pipeline = |transparent| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "Transparent Marker Render Pipeline"
+                } else {
+                    "Marker Render Pipeline"
+                }),
+                layout: Some(&layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_marker"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[
+                        Some(BASIC_VERTEX_BUFFER_LAYOUT),
+                        Some(wgpu::VertexBufferLayout {
+                            array_stride: INSTANCE_STRIDE,
+                            step_mode: wgpu::VertexStepMode::Instance,
+                            attributes: &wgpu::vertex_attr_array![
+                                2 => Float32x4, // position, scale
+                                3 => Float32x4, // rotation
+                                4 => Float32x4, // color, opacity
+                            ],
+                        }),
+                    ],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(if transparent {
+                        "fs_transparent_marker"
+                    } else {
+                        "fs_marker"
                     }),
-                ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_marker"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[color_target(color_format, transparent)],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: depth_state(transparent),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let mut vertices: Vec<Vertex> = Vec::new();
         let shape_vertices = MarkerShape::ALL.map(|shape| {
             let start = vertices.len() as u32;
@@ -309,7 +327,8 @@ impl MarkerBatch {
             usage: wgpu::BufferUsages::VERTEX,
         });
         Self {
-            pipeline,
+            pipeline: pipeline(false),
+            transparent_pipeline: pipeline(true),
             shape_buffer,
             shape_vertices,
             sets: BTreeMap::new(),
@@ -332,8 +351,11 @@ impl MarkerBatch {
             buffer: None,
             capacity: 0,
             count: 0,
+            opacity: description.opacity,
+            center: [0.0; 3],
+            sortable: Vec::new(),
         };
-        Self::upload(device, queue, &mut set, &encode(description));
+        Self::replace(device, queue, &mut set, description);
         self.sets.insert(id, set);
         id
     }
@@ -348,8 +370,22 @@ impl MarkerBatch {
         description: &MarkersDescription,
     ) {
         let set = self.sets.get_mut(&id).expect("the caller checked the id");
+        Self::replace(device, queue, set, description);
+    }
+
+    fn replace(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        set: &mut Markers,
+        description: &MarkersDescription,
+    ) {
+        let markers = encode(description);
+        Self::upload(device, queue, set, &markers);
         set.shape = description.shape;
-        Self::upload(device, queue, set, &encode(description));
+        set.opacity = description.opacity;
+        set.center = center(&description.positions);
+        let sortable = is_transparent(set.opacity) && set.count <= MAX_TRANSPARENT_INSTANCES;
+        set.sortable = if sortable { markers } else { Vec::new() };
     }
 
     /// Writes `markers` into the buffer of `set`, which gets a new one when
@@ -399,7 +435,28 @@ impl MarkerBatch {
         self.sets.contains_key(&id)
     }
 
-    /// Draws every set that has markers, in the order they were made.
+    /// Adds the transparent markers to `pass`: one by one, or whole sets when
+    /// there are more than `MAX_TRANSPARENT_INSTANCES`, so that what sorting
+    /// them costs a frame is limited.
+    pub(crate) fn add_transparent(&self, pass: &mut TransparentPass) {
+        let transparent = || {
+            self.sets
+                .iter()
+                .filter(|(_, set)| set.count > 0 && is_transparent(set.opacity))
+        };
+        let count: usize = transparent().map(|(_, set)| set.count).sum();
+        for (&id, set) in transparent() {
+            if count > MAX_TRANSPARENT_INSTANCES {
+                pass.add_marker_set(set.center, id);
+                continue;
+            }
+            for &marker in &set.sortable {
+                pass.add_marker(set.shape, marker);
+            }
+        }
+    }
+
+    /// Draws every opaque set that has markers, in the order they were made.
     pub(crate) fn draw(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
@@ -411,17 +468,52 @@ impl MarkerBatch {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, camera_bind_group, &[]);
         pass.set_vertex_buffer(0, self.shape_buffer.slice(..));
-        for set in self.sets.values() {
-            let Some(buffer) = &set.buffer else {
-                continue;
-            };
-            let used = set.count as wgpu::BufferAddress * INSTANCE_STRIDE;
-            pass.set_vertex_buffer(1, buffer.slice(..used));
-            pass.draw(
-                self.shape_vertices[set.shape as usize].clone(),
-                0..set.count as u32,
-            );
+        for set in self.sets.values().filter(|set| set.opacity >= 1.0) {
+            self.draw_set(pass, set);
         }
+    }
+
+    /// Prepares `pass` for `draw_transparent_set` and
+    /// `draw_transparent_markers`.
+    pub(crate) fn begin_transparent(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        camera_bind_group: &wgpu::BindGroup,
+    ) {
+        pass.set_pipeline(&self.transparent_pipeline);
+        pass.set_bind_group(0, camera_bind_group, &[]);
+        pass.set_vertex_buffer(0, self.shape_buffer.slice(..));
+    }
+
+    /// Draws the set `id` as a whole.
+    pub(crate) fn draw_transparent_set(&self, pass: &mut wgpu::RenderPass<'_>, id: u64) {
+        if let Some(set) = self.sets.get(&id) {
+            self.draw_set(pass, set);
+        }
+    }
+
+    /// Draws markers of `shape`: the `instances` of `buffer`.
+    pub(crate) fn draw_transparent_markers(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        buffer: &wgpu::Buffer,
+        shape: MarkerShape,
+        instances: Range<u32>,
+    ) {
+        pass.set_vertex_buffer(1, buffer.slice(..));
+        pass.draw(self.shape_vertices[shape as usize].clone(), instances);
+    }
+
+    fn draw_set(&self, pass: &mut wgpu::RenderPass<'_>, set: &Markers) {
+        let Some(buffer) = &set.buffer else {
+            return;
+        };
+        let used = set.count as wgpu::BufferAddress * INSTANCE_STRIDE;
+        pass.set_vertex_buffer(1, buffer.slice(..used));
+        pass.draw(
+            self.shape_vertices[set.shape as usize].clone(),
+            0..set.count as u32,
+        );
     }
 }
 
@@ -436,6 +528,7 @@ mod tests {
             scales: vec![1.0],
             colors: vec![[0.0; 3]],
             orientations: None,
+            opacity: 1.0,
         }
     }
 
@@ -529,6 +622,17 @@ mod tests {
             ..description()
         };
         refused(zero, "marker orientation 0");
+    }
+
+    #[test]
+    fn marker_opacity_is_checked() {
+        for opacity in [-0.1, 1.1, f32::NAN] {
+            let markers = MarkersDescription {
+                opacity,
+                ..description()
+            };
+            refused(markers, "opacity must be between 0 and 1");
+        }
     }
 
     #[test]

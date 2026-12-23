@@ -6,7 +6,11 @@ use std::{collections::BTreeMap, ops::Range};
 
 use crate::wgpu_utils::*;
 use crate::{
-    Renderer, camera, geometry, grid, lines, markers, mesh, range_allocator::RangeAllocator,
+    Renderer, camera, geometry, grid, lines, markers, mesh,
+    range_allocator::RangeAllocator,
+    transparency::{
+        AssetInstance, TransparentDraw, TransparentPass, check_opacity, is_transparent,
+    },
     vertex_arena::VertexArena,
 };
 
@@ -26,14 +30,24 @@ pub const DEFAULT_HEIGHT_GAIN: f32 = 0.35;
 pub const MAX_GEOMETRY_LAYERS: u32 = 64;
 const _: () = assert!(MAX_GEOMETRY_LAYERS == u64::BITS);
 
+/// Most transparent things (asset instances, markers, voxel chunks and line
+/// strips of an opacity below 1) that are sorted by distance for a frame.
+/// Above this, the farthest are drawn unsorted, behind the others. More
+/// transparent markers than this are not sorted one by one but set by set.
+pub const MAX_TRANSPARENT_INSTANCES: usize = 65536;
+
 /// Bytes between the styles of two layers in the uniform buffer they share:
 /// the style of a layer is bound at an offset, which has to be a multiple of
 /// at most 256 (`min_uniform_buffer_offset_alignment`, 256 in the default
 /// limits).
 const LAYER_STYLE_STRIDE: wgpu::BufferAddress = 256;
-/// Bytes of the style of one layer, a `vec4<f32>`.
-const LAYER_STYLE_SIZE: wgpu::BufferAddress =
+/// Where in the style of a layer its opacity is, behind the tint, a
+/// `vec4<f32>`.
+const LAYER_OPACITY_OFFSET: wgpu::BufferAddress =
     std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress;
+/// Bytes of the style of one layer: the tint and the opacity, padded to whole
+/// `vec4<f32>`s.
+const LAYER_STYLE_SIZE: wgpu::BufferAddress = 2 * LAYER_OPACITY_OFFSET;
 
 /// Format of the frames `render` returns: BGRA, 8 bit sRGB.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -116,6 +130,12 @@ fn assert_layer(layer: u32) {
     );
 }
 
+fn assert_opacity(opacity: f32) {
+    if let Err(message) = check_opacity(opacity) {
+        panic!("{message}");
+    }
+}
+
 fn assert_valid_line(description: &lines::LineDescription) {
     if let Err(message) = description.validate() {
         panic!("{message}");
@@ -125,6 +145,15 @@ fn assert_valid_line(description: &lines::LineDescription) {
 fn assert_valid_markers(description: &markers::MarkersDescription) {
     if let Err(message) = description.validate() {
         panic!("{message}");
+    }
+}
+
+/// The entry point of the voxel and the asset shader for a pipeline.
+fn fragment_entry_point(transparent: bool) -> &'static str {
+    if transparent {
+        "fs_transparent"
+    } else {
+        "fs_main"
     }
 }
 
@@ -150,7 +179,9 @@ struct WgpuAcceleratedState {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub environment_pipeline: wgpu::RenderPipeline,
+    pub transparent_environment_pipeline: wgpu::RenderPipeline,
     pub asset_pipeline: wgpu::RenderPipeline,
+    pub transparent_asset_pipeline: wgpu::RenderPipeline,
     pub pixel_size: u32,
     pub camera_uniform_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
@@ -305,6 +336,10 @@ impl Asset {
     fn slots(&self) -> Range<usize> {
         self.first_instance as usize..(self.first_instance + self.instance_count) as usize
     }
+
+    fn vertices(&self) -> Range<u32> {
+        self.vertex_offset..self.vertex_offset + self.vertex_count
+    }
 }
 
 /// The meshes and their instances. An instance id is never used again, the
@@ -319,6 +354,7 @@ struct Assets {
     transforms: InstanceData<geometry::RealTwist>,
     colors: InstanceData<[f32; 3]>,
     visible: Vec<bool>,
+    opacities: Vec<f32>,
     textures: Vec<usize>,
     texture_bind_groups: Vec<wgpu::BindGroup>,
     texture_layout: wgpu::BindGroupLayout,
@@ -329,10 +365,21 @@ struct Assets {
     next_id: u64,
 }
 
-fn draw_runs(visible: &[bool], textures: &[usize], first: u32) -> Vec<(Range<u32>, usize)> {
+/// The opaque instances that are visible, numbered from `first` on, as ranges
+/// of the same texture.
+fn draw_runs(
+    visible: &[bool],
+    opacities: &[f32],
+    textures: &[usize],
+    first: u32,
+) -> Vec<(Range<u32>, usize)> {
     let mut runs: Vec<(Range<u32>, usize)> = Vec::new();
-    for (instance, (&visible, &texture)) in (first..).zip(visible.iter().zip(textures)) {
-        if !visible {
+    let shown = visible
+        .iter()
+        .zip(opacities)
+        .map(|(&visible, &opacity)| visible && opacity >= 1.0);
+    for (instance, (shown, &texture)) in (first..).zip(shown.zip(textures)) {
+        if !shown {
             continue;
         }
         match runs.last_mut() {
@@ -463,6 +510,7 @@ impl Assets {
             transforms: InstanceData::new(device, "Asset Transform Buffer"),
             colors: InstanceData::new(device, "Asset Color Buffer"),
             visible: Vec::new(),
+            opacities: Vec::new(),
             textures: Vec::new(),
             texture_bind_groups: Vec::new(),
             texture_layout: create_texture_layout(device),
@@ -593,9 +641,11 @@ impl Assets {
             .fill(device, queue, slots.clone(), DEFAULT_ASSET_COLOR);
         if slots.end > self.visible.len() {
             self.visible.resize(slots.end, true);
+            self.opacities.resize(slots.end, 1.0);
             self.textures.resize(slots.end, 0);
         }
         self.visible[slots.clone()].fill(true);
+        self.opacities[slots.clone()].fill(1.0);
         self.textures[slots].fill(0);
         self.assets.insert(first_id, asset);
         first_id
@@ -688,6 +738,7 @@ impl Assets {
         self.transforms.compact(&kept);
         self.colors.compact(&kept);
         self.visible = gather(&self.visible, &kept);
+        self.opacities = gather(&self.opacities, &kept);
         self.textures = gather(&self.textures, &kept);
         let mut used = 0;
         for asset in self.assets.values_mut() {
@@ -712,6 +763,11 @@ impl Assets {
         self.visible[slot] = visible;
     }
 
+    fn set_opacity(&mut self, id: u64, opacity: f32) {
+        let slot = self.slot(id);
+        self.opacities[slot] = opacity;
+    }
+
     fn set_texture(&mut self, id: u64, texture: Option<usize>) {
         let slot = self.slot(id);
         let texture = texture.unwrap_or(0);
@@ -725,9 +781,27 @@ impl Assets {
     fn draw_runs(&self, asset: &Asset) -> Vec<(Range<u32>, usize)> {
         draw_runs(
             &self.visible[asset.slots()],
+            &self.opacities[asset.slots()],
             &self.textures[asset.slots()],
             asset.first_instance,
         )
+    }
+
+    /// Adds the visible transparent instances to `pass`.
+    fn add_transparent(&self, pass: &mut TransparentPass) {
+        for asset in self.assets.values() {
+            for slot in asset.slots() {
+                if !self.visible[slot] || !is_transparent(self.opacities[slot]) {
+                    continue;
+                }
+                let instance = AssetInstance {
+                    transform: self.transforms.values[slot],
+                    color: self.colors.values[slot],
+                    opacity: self.opacities[slot],
+                };
+                pass.add_asset(asset.vertices(), self.textures[slot], instance);
+            }
+        }
     }
 
     fn flush_instances(&mut self, queue: &wgpu::Queue) {
@@ -783,12 +857,15 @@ pub struct WgpuAccelerated {
     grids: grid::Grids,
     lines: lines::LineBatch,
     markers: markers::MarkerBatch,
+    /// What the frame draws blended, set by `prepare_frame`
+    transparent: TransparentPass,
     frame_index: usize,
     frustum_culling: bool,
     drawn_chunks: u32,
     environment_visible: bool,
-    /// The geometry layers drawn, a bit each
+    /// The geometry layers shown, a bit each
     visible_layers: u64,
+    layer_opacities: [f32; MAX_GEOMETRY_LAYERS as usize],
 }
 
 impl WgpuAccelerated {
@@ -805,12 +882,24 @@ impl WgpuAccelerated {
 
     /// `(drawn, total)` of the last frame: the chunks of the visible geometry
     /// layers that were in view, and all of them. The chunks of hidden layers
-    /// count in neither.
+    /// and of layers of opacity 0 count in neither.
     pub fn drawn_chunks(&self) -> (u32, u32) {
         (
             self.drawn_chunks,
-            self.vertex_arena.chunk_count(self.visible_layers),
+            self.vertex_arena
+                .chunk_count(self.layers_shown(|opacity| opacity > 0.0)),
         )
+    }
+
+    /// The layers that are not hidden and of an opacity `wanted` takes, a bit
+    /// each.
+    fn layers_shown(&self, wanted: impl Fn(f32) -> bool) -> u64 {
+        self.layer_opacities
+            .iter()
+            .enumerate()
+            .filter(|&(_, &opacity)| wanted(opacity))
+            .fold(0, |layers, (layer, _)| layers | 1 << layer)
+            & self.visible_layers
     }
 
     /// Whether `grid_id` was returned by `create_grid` and not removed since.
@@ -1014,7 +1103,8 @@ impl WgpuAccelerated {
             label: Some("Layer Style Buffer"),
             size: LAYER_STYLE_STRIDE * MAX_GEOMETRY_LAYERS as wgpu::BufferAddress,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            // Zeroed: every layer uses the colormap
+            // Zeroed: every layer uses the colormap. The opacities are read
+            // only of transparent layers, after they were written.
             mapped_at_creation: false,
         });
         let layer_style_bind_group_layout =
@@ -1062,46 +1152,43 @@ impl WgpuAccelerated {
         });
 
         // Environment pipeline
-        let environment_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Environment Render Pipeline"),
-            layout: Some(&environment_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &environment_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(BASIC_VERTEX_BUFFER_LAYOUT)],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &environment_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let environment_pipeline = |transparent| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "Transparent Environment Render Pipeline"
+                } else {
+                    "Environment Render Pipeline"
+                }),
+                layout: Some(&environment_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &environment_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(BASIC_VERTEX_BUFFER_LAYOUT)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &environment_shader,
+                    entry_point: Some(fragment_entry_point(transparent)),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[color_target(color_format, transparent)],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: depth_state(transparent),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let vertex_arena = VertexArena::new(&device);
         let assets = Assets::new(&device, &queue);
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
         let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
         let markers = markers::MarkerBatch::new(&device, &camera_bind_group_layout, color_format);
+        let transparent = TransparentPass::new();
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Asset Pipeline Layout"),
@@ -1118,71 +1205,93 @@ impl WgpuAccelerated {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model.wgsl").into()),
         });
 
-        // Asset pipeline
-        let asset_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Asset Render Pipeline"),
-            layout: Some(&asset_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &asset_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: ASSET_VERTEX_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3,
-                            1 => Float32x3,
-                            2 => Float32x2,
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: InstanceData::<geometry::RealTwist>::STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            3 => Float32x3, // linear.x, linear.y, linear.z
-                            4 => Float32x4, // rotational.x, rotational.y, rotational.z, rotational.w
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: InstanceData::<[f32; 3]>::STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![5 => Float32x3],
-                    }),
+        // Asset pipelines
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: ASSET_VERTEX_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+            ],
+        };
+        let opaque_buffers = [
+            Some(vertex_layout.clone()),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: InstanceData::<geometry::RealTwist>::STRIDE,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    3 => Float32x3, // linear.x, linear.y, linear.z
+                    4 => Float32x4, // rotational.x, rotational.y, rotational.z, rotational.w
                 ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &asset_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
             }),
-            primitive: wgpu::PrimitiveState {
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: InstanceData::<[f32; 3]>::STRIDE,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![5 => Float32x3],
             }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        ];
+        // The same in one buffer, in the order they are drawn
+        let transparent_buffers = [
+            Some(vertex_layout),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<AssetInstance>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    3 => Float32x3,
+                    4 => Float32x4,
+                    5 => Float32x3,
+                    6 => Float32, // opacity
+                ],
+            }),
+        ];
+        let asset_pipeline = |transparent| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "Transparent Asset Render Pipeline"
+                } else {
+                    "Asset Render Pipeline"
+                }),
+                layout: Some(&asset_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &asset_shader,
+                    entry_point: Some(if transparent {
+                        "vs_transparent"
+                    } else {
+                        "vs_main"
+                    }),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: if transparent {
+                        &transparent_buffers
+                    } else {
+                        &opaque_buffers
+                    },
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &asset_shader,
+                    entry_point: Some(fragment_entry_point(transparent)),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[color_target(color_format, transparent)],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: depth_state(transparent),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let state = WgpuAcceleratedState {
+            environment_pipeline: environment_pipeline(false),
+            transparent_environment_pipeline: environment_pipeline(true),
+            asset_pipeline: asset_pipeline(false),
+            transparent_asset_pipeline: asset_pipeline(true),
             device,
             queue,
-            environment_pipeline,
-            asset_pipeline,
             pixel_size: std::mem::size_of::<[u8; 4]>() as u32,
             camera_uniform_buffer,
             camera_bind_group,
@@ -1203,11 +1312,13 @@ impl WgpuAccelerated {
             grids,
             lines,
             markers,
+            transparent,
             frame_index: 0,
             frustum_culling: true,
             drawn_chunks: 0,
             environment_visible: true,
             visible_layers: u64::MAX,
+            layer_opacities: [1.0; MAX_GEOMETRY_LAYERS as usize],
         })
     }
 
@@ -1278,8 +1389,9 @@ impl WgpuAccelerated {
         self.frame_index = 0;
     }
 
-    /// Flushes what changed since the last frame and culls the voxel
-    /// geometry for `camera_state`, before a frame is drawn.
+    /// Flushes what changed since the last frame, culls the voxel geometry
+    /// for `camera_state` and sorts what is transparent, before a frame is
+    /// drawn.
     fn prepare_frame(&mut self, camera_state: &camera::CameraState) {
         self.assets.flush_instances(&self.state.queue);
         self.grids.prepare(&self.state.device, &self.state.queue);
@@ -1288,8 +1400,25 @@ impl WgpuAccelerated {
             &self.state.device,
             &self.state.queue,
             frustum.as_ref(),
-            self.visible_layers,
+            self.layers_shown(|opacity| opacity >= 1.0),
         );
+        self.transparent.begin(camera_state.position.into());
+        for (layer, vertices, center) in self
+            .vertex_arena
+            .chunks_in_view(frustum.as_ref(), self.layers_shown(is_transparent))
+        {
+            self.drawn_chunks += 1;
+            if self.environment_visible {
+                self.transparent.add_chunk(center, layer, vertices);
+            }
+        }
+        self.assets.add_transparent(&mut self.transparent);
+        self.markers.add_transparent(&mut self.transparent);
+        for (id, center) in self.lines.transparent_strips() {
+            self.transparent.add_line_strip(center, id);
+        }
+        self.transparent
+            .finish(&self.state.device, &self.state.queue);
         self.state.queue.write_buffer(
             &self.state.camera_uniform_buffer,
             0,
@@ -1298,7 +1427,10 @@ impl WgpuAccelerated {
     }
 
     /// Records drawing the scene into `color_view` and `depth_view`, both
-    /// cleared first.
+    /// cleared first: everything opaque, then what is transparent from the
+    /// farthest to the nearest, then the line strips that are over everything.
+    /// Without anything transparent those are drawn with the opaque strips, in
+    /// the order they were created.
     fn encode_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1331,7 +1463,7 @@ impl WgpuAccelerated {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        if self.drawn_chunks > 0 && self.environment_visible {
+        if !self.vertex_arena.layer_ranges().is_empty() && self.environment_visible {
             render_pass.set_pipeline(&self.state.environment_pipeline);
             render_pass.set_bind_group(0, &self.state.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
@@ -1359,10 +1491,7 @@ impl WgpuAccelerated {
             for asset in self.assets.assets.values() {
                 for (instances, texture) in self.assets.draw_runs(asset) {
                     render_pass.set_bind_group(1, &self.assets.texture_bind_groups[texture], &[]);
-                    render_pass.draw(
-                        asset.vertex_offset..asset.vertex_offset + asset.vertex_count,
-                        instances,
-                    );
+                    render_pass.draw(asset.vertices(), instances);
                 }
             }
         }
@@ -1370,8 +1499,82 @@ impl WgpuAccelerated {
             .draw(&mut render_pass, &self.state.camera_bind_group);
         self.grids
             .draw(&mut render_pass, &self.state.camera_bind_group);
-        self.lines
-            .draw(&mut render_pass, &self.state.camera_bind_group);
+        let camera = &self.state.camera_bind_group;
+        let blended = !self.transparent.draws().is_empty() || self.lines.has_transparent_overlay();
+        self.lines.draw_opaque(&mut render_pass, camera, !blended);
+        if blended {
+            self.encode_transparent(&mut render_pass);
+            self.lines.draw_overlays(&mut render_pass, camera);
+        }
+    }
+
+    /// Records the draw calls of the transparent pass.
+    fn encode_transparent(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        let camera = &self.state.camera_bind_group;
+        let mut last = None;
+        for draw in self.transparent.draws() {
+            // What the draws of a kind share is set for the first of them
+            let kind = std::mem::discriminant(draw);
+            let first = last.replace(kind) != Some(kind);
+            match draw {
+                TransparentDraw::Chunk { layer, vertices } => {
+                    if first {
+                        render_pass.set_pipeline(&self.state.transparent_environment_pipeline);
+                        render_pass.set_bind_group(0, camera, &[]);
+                        render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
+                        render_pass
+                            .set_vertex_buffer(0, self.vertex_arena.vertex_buffer().slice(..));
+                    }
+                    render_pass.set_bind_group(
+                        2,
+                        &self.state.layer_style_bind_group,
+                        &[*layer * LAYER_STYLE_STRIDE as u32],
+                    );
+                    render_pass.draw(vertices.clone(), 0..1);
+                }
+                TransparentDraw::Assets {
+                    vertices,
+                    texture,
+                    instances,
+                } => {
+                    let Some(buffer) = self.transparent.asset_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        render_pass.set_pipeline(&self.state.transparent_asset_pipeline);
+                        render_pass.set_bind_group(0, camera, &[]);
+                        render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
+                        render_pass.set_vertex_buffer(1, buffer.slice(..));
+                    }
+                    let texture = &self.assets.texture_bind_groups[*texture as usize];
+                    render_pass.set_bind_group(1, texture, &[]);
+                    render_pass.draw(vertices.clone(), instances.clone());
+                }
+                TransparentDraw::Markers { shape, instances } => {
+                    let Some(buffer) = self.transparent.marker_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        self.markers.begin_transparent(render_pass, camera);
+                    }
+                    self.markers.draw_transparent_markers(
+                        render_pass,
+                        buffer,
+                        *shape,
+                        instances.clone(),
+                    );
+                }
+                TransparentDraw::MarkerSet(id) => {
+                    if first {
+                        self.markers.begin_transparent(render_pass, camera);
+                    }
+                    self.markers.draw_transparent_set(render_pass, *id);
+                }
+                TransparentDraw::LineStrip(id) => {
+                    self.lines.draw_strip(render_pass, camera, *id);
+                }
+            }
+        }
     }
 
     /// Configures the surface and its depth buffer at the configured frame
@@ -1665,6 +1868,21 @@ impl Renderer for WgpuAccelerated {
         self.submit_writes();
     }
 
+    fn set_geometry_layer_opacity(&mut self, layer: u32, opacity: f32) {
+        assert_layer(layer);
+        assert_opacity(opacity);
+        if self.layer_opacities[layer as usize] == opacity {
+            return;
+        }
+        self.layer_opacities[layer as usize] = opacity;
+        self.state.queue.write_buffer(
+            &self.state.layer_style_buffer,
+            layer as wgpu::BufferAddress * LAYER_STYLE_STRIDE + LAYER_OPACITY_OFFSET,
+            bytemuck::bytes_of(&opacity),
+        );
+        self.submit_writes();
+    }
+
     /// # Panics
     ///
     /// When the mesh has texture coordinates for another count of triangles than
@@ -1732,6 +1950,14 @@ impl Renderer for WgpuAccelerated {
     /// When there is no such instance.
     fn set_asset_color(&mut self, instance_id: Self::AssetInstanceId, color: [f32; 3]) {
         self.assets.set_color(instance_id, color);
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such instance, and for an opacity outside 0..=1.
+    fn set_asset_opacity(&mut self, instance_id: Self::AssetInstanceId, opacity: f32) {
+        assert_opacity(opacity);
+        self.assets.set_opacity(instance_id, opacity);
     }
 
     /// # Panics
@@ -1851,17 +2077,35 @@ mod tests {
     }
 
     fn runs(visible: &[bool], first: u32) -> Vec<(u32, u32)> {
-        draw_runs(visible, &vec![0; visible.len()], first)
-            .into_iter()
-            .map(|(range, _)| (range.start, range.end))
-            .collect()
+        draw_runs(
+            visible,
+            &vec![1.0; visible.len()],
+            &vec![0; visible.len()],
+            first,
+        )
+        .into_iter()
+        .map(|(range, _)| (range.start, range.end))
+        .collect()
     }
 
     #[test]
     fn texture_changes_split_runs() {
         assert_eq!(
-            draw_runs(&[true, true, true, false, true], &[0, 1, 1, 1, 1], 4),
+            draw_runs(
+                &[true, true, true, false, true],
+                &[1.0; 5],
+                &[0, 1, 1, 1, 1],
+                4
+            ),
             [(4..5, 0), (5..7, 1), (8..9, 1)]
+        );
+    }
+
+    #[test]
+    fn transparent_instances_split_runs() {
+        assert_eq!(
+            draw_runs(&[true; 5], &[1.0, 0.5, 1.0, 1.0, 0.0], &[0; 5], 4),
+            [(4..5, 0), (6..8, 0)]
         );
     }
 
@@ -2363,6 +2607,121 @@ mod tests {
         );
     }
 
+    /// So is the opacity of a layer.
+    #[test]
+    fn layer_opacities_without_frames_do_not_pile_up() {
+        use super::{MAX_GEOMETRY_LAYERS, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the opacity of a layer
+        const BYTES_PER_CALL: isize = std::mem::size_of::<f32>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.set_geometry_layer_opacity(0, 0.5);
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            renderer.set_geometry_layer_opacity(
+                call % MAX_GEOMETRY_LAYERS,
+                (call + 1) as f32 / CALLS as f32,
+            );
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} opacities without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
+    /// Transparent things are sorted and uploaded again for every frame: the
+    /// memory for that stays what the most of them needed.
+    #[test]
+    fn transparent_frames_do_not_grow_gpu_memory() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const COUNT: usize = 5000;
+        const FRAMES: usize = 200;
+        // A pose, a color and an opacity for each instance and marker
+        const FRAME_BYTES: isize = (2 * COUNT * std::mem::size_of::<[f32; 11]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 16;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+        let camera = OrbitCamera::default().get_state(1.0);
+        let mut output = vec![0; (size * size * 4) as usize];
+
+        renderer.render(&camera, &mut output);
+        renderer.render(&camera, &mut output);
+        let empty = buffer_memory();
+        let ids = renderer.upload_asset(flat_mesh(1), COUNT);
+        for &id in &ids {
+            renderer.set_asset_opacity(id, 0.5);
+        }
+        renderer.create_markers(MarkersDescription {
+            shape: MarkerShape::Cube,
+            positions: vec![[0.0; 3]; COUNT],
+            scales: vec![0.1],
+            colors: vec![[1.0; 3]],
+            orientations: None,
+            opacity: 0.5,
+        });
+        renderer.render(&camera, &mut output);
+        renderer.render(&camera, &mut output);
+        let start = buffer_memory();
+        assert!(
+            start - empty >= FRAME_BYTES,
+            "transparent things take {} bytes",
+            start - empty
+        );
+        for frame in 0..FRAMES {
+            // Fewer and more of them
+            renderer.set_asset_opacity(ids[frame % COUNT], (frame % 2) as f32);
+            renderer.render(&camera, &mut output);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < FRAME_BYTES,
+            "{FRAMES} frames of {FRAME_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
     /// Line strips are upload paths of their own: creating one, replacing its
     /// points and dropping it all stage queue writes, whose copies have to be
     /// freed without a frame.
@@ -2393,6 +2752,7 @@ mod tests {
             colors: vec![[0.25, 0.5, 0.75]; POINTS],
             width_px: 2.0,
             depth_test: true,
+            opacity: 1.0,
         };
         let device = renderer.state.device.clone();
         let buffer_memory = || {
@@ -2459,6 +2819,7 @@ mod tests {
             colors: vec![[1.0, 1.0, 1.0]],
             width_px: 3.0,
             depth_test: true,
+            opacity: 1.0,
         };
         let camera = OrbitCamera::default().get_state(1.0);
         let frame = |renderer: &mut WgpuAccelerated| {
@@ -2761,6 +3122,7 @@ mod tests {
             scales: vec![0.1],
             colors: vec![[0.25, 0.5, 0.75]],
             orientations: None,
+            opacity: 1.0,
         };
         let device = renderer.state.device.clone();
         let buffer_memory = || {
@@ -2817,6 +3179,7 @@ mod tests {
             scales: vec![1.0],
             colors: vec![[1.0; 3]],
             orientations: None,
+            opacity: 1.0,
         };
         let id = renderer.create_markers(markers.clone());
         renderer.remove_markers(id);

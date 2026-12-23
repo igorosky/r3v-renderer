@@ -78,12 +78,15 @@ export interface GridDescription {
  * coordinate finite. `colors` are sRGB, components between 0 and 1, in the same
  * form: 1 color for the whole strip or 1 per point, which is interpolated
  * between the points in linear space. `depth_test` true lets voxels and meshes
- * in front hide the strip, false draws it over them. Every field is required. */
+ * in front hide the strip, false draws it over everything. `opacity` is between
+ * 0 (not drawn) and 1 (opaque, also when it is left out), every other field is
+ * required. */
 export interface LineDescription {
     points: Float32Array | Vec3[];
     colors: Float32Array | Vec3[];
     width_px: number;
     depth_test: boolean;
+    opacity?: number;
 }
 
 /** Many markers of one shape, set in one call. `positions` are world
@@ -94,13 +97,15 @@ export interface LineDescription {
  * components between 0 and 1. `scales` and `colors` hold one value for all
  * markers or one per marker. `orientations` hold a quaternion x, y, z, w per
  * marker (normalized, not all zeros); without them no marker is turned. Cones
- * and arrows point along +X before they are turned. */
+ * and arrows point along +X before they are turned. `opacity` is between 0 (not
+ * drawn) and 1 (opaque, also when it is left out). */
 export interface MarkersDescription {
     shape: "sphere" | "cube" | "cone" | "arrow";
     positions: Float32Array | Vec3[];
     scales: Float32Array | number[];
     colors: Float32Array | Vec3[];
     orientations?: Float32Array | Vec4[] | null;
+    opacity?: number;
 }
 
 export interface TerrainColoring {

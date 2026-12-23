@@ -1297,6 +1297,8 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.clear_geometry_layer(1),
         () => renderer.set_geometry_layer_visible(1, false),
         () => renderer.set_geometry_layer_color(1, null),
+        () => renderer.set_geometry_layer_opacity(1, 0.5),
+        () => renderer.set_asset_opacity(0, 0.5),
         () => renderer.upload_asset(mesh, 1),
         () => renderer.set_asset_visibility(0, false),
         () => renderer.remove_asset(0),
@@ -2083,6 +2085,134 @@ async function renderer_destroys_replaced_marker_buffers() {
     });
 }
 
+// ----------------------------------------------------------------- transparency
+
+/** 0.5 and 0.25 of a full channel in linear space, in 8 bit sRGB. */
+const [HALF, QUARTER] = [188, 137];
+
+const near3 = (actual, expected) => actual.every((value, k) => Math.abs(value - expected[k]) <= 3);
+
+async function renderer_opacity_blends() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const shown = async (expected, what) => {
+        const rgb = rgbAt(await renderNow(renderer, camera, w, h), w / 2, h / 2);
+        check(near3(rgb, expected), `${what}: ${rgb}, expected ${expected}`);
+    };
+    const cube = (y, color, opacity) => ({
+        shape: "cube", positions: [[0, y, 0]], scales: [0.5], colors: [color], opacity,
+    });
+
+    // An asset near the camera, markers below it and a line over everything
+    const sheet = new rr.Mesh([new rr.Triangle([-9, 0, 9], [9, 0, 9], [0, 0, -9])]);
+    const [asset] = renderer.upload_asset(sheet, 1);
+    renderer.set_asset_transform(asset, new rr.Twist([0, 2, 0]));
+    renderer.set_asset_color(asset, [1, 0, 0]);
+    await shown([255, 0, 0], "opaque asset");
+    renderer.set_asset_opacity(asset, 0.5);
+    await shown([HALF, 0, 0], "asset");
+    const markers = renderer.create_markers(cube(0, [0, 0, 1], 0.5));
+    await shown([HALF, 0, QUARTER], "markers behind an asset");
+    renderer.update_markers(markers, cube(0, [0, 0, 1]));
+    await shown([HALF, 0, HALF], "opaque by default");
+    const line = acrossTheFrame({ depth_test: false, colors: [[0, 1, 0]], width_px: 8 });
+    const id = renderer.create_line_strip({ ...line, opacity: 0.5 });
+    await shown([QUARTER, HALF, QUARTER], "line over everything");
+    renderer.update_line_strip(id, line);
+    await shown([0, 255, 0], "opaque line");
+    renderer.update_line_strip(id, { ...line, opacity: 0 });
+    renderer.set_asset_opacity(asset, 0);
+    renderer.remove_markers(markers);
+    await shown([0, 0, 0], "opacity 0");
+}
+
+async function renderer_opacity_arguments_are_checked() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    addBlock(renderer, 1.0, 4, 4, 2);
+    const camera = new rr.OrbitCamera([6, 6, 3], 10);
+    const [asset] = renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const line = renderer.create_line_strip(acrossTheFrame());
+    const markers = renderer.create_markers(rowOfSpheres());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const calls = [
+        (opacity) => renderer.set_asset_opacity(asset, opacity),
+        (opacity) => renderer.set_geometry_layer_opacity(0, opacity),
+        (opacity) => renderer.create_line_strip(acrossTheFrame({ opacity })),
+        (opacity) => renderer.update_line_strip(line, acrossTheFrame({ opacity })),
+        (opacity) => renderer.create_markers(rowOfSpheres({ opacity })),
+        (opacity) => renderer.update_markers(markers, rowOfSpheres({ opacity })),
+    ];
+    for (const call of calls) {
+        for (const opacity of [-0.1, 1.1, NaN, Infinity, -Infinity, 1e300]) {
+            await throws(() => call(opacity), RangeError, "opacity must be between 0 and 1");
+        }
+        for (const opacity of ["0.5", null, true, {}]) {
+            await throws(() => call(opacity), TypeError, "opacity");
+        }
+    }
+    await throws(() => renderer.set_asset_opacity(asset), TypeError, "opacity");
+    await throws(() => renderer.set_geometry_layer_opacity(0), TypeError, "opacity");
+
+    for (const layer of [64, -1, 1.5, NaN]) {
+        await throws(() => renderer.set_geometry_layer_opacity(layer, 0.5), RangeError, "layer");
+    }
+    await throws(() => renderer.set_geometry_layer_opacity("0", 0.5), TypeError, "layer");
+    for (const id of [asset + 1, -1, 0.5]) {
+        await throws(() => renderer.set_asset_opacity(id, 0.5), RangeError, "instance");
+    }
+    await throws(() => renderer.set_asset_opacity("0", 0.5), TypeError, "instance_id");
+
+    // Nothing was changed and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+    for (const call of calls) {
+        for (const opacity of [0, 0.5, 1]) {
+            call(opacity);
+        }
+    }
+    check(renderer.create_line_strip(acrossTheFrame()) === line + 4);
+    check(renderer.create_markers(rowOfSpheres()) === markers + 4);
+    renderer.remove_asset(asset);
+    await throws(() => renderer.set_asset_opacity(asset, 0.5), RangeError, `instance ${asset}`);
+}
+
+async function renderer_destroys_replaced_transparent_buffers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const shown = async () => [...await renderNow(renderer, markersCamera(), w, h)];
+    // The first ones are in view, the others far away
+    const many = (count, fields) => {
+        const positions = new Float32Array(3 * count).fill(1000);
+        positions.set([-2, 0, 0, 0, 0, 0, 2, 0, 0]);
+        return rowOfSpheres({ positions, colors: new Float32Array([1, 1, 1]), opacity: 0.5, ...fields });
+    };
+
+    await recordingDestroyedBuffers(async (taken, made) => {
+        const id = renderer.create_markers(many(3));
+        const assets = renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 3000);
+        for (const asset of assets) {
+            renderer.set_asset_transform(asset, new rr.Twist([1000, 0, 0]));
+        }
+        renderer.set_asset_opacity(assets[0], 0.5);
+        const few = await shown();
+        taken();
+        made();
+        check(same(await shown(), few));
+        check(same(taken(), []) && same(made(), []), "frames make no buffers");
+
+        renderer.update_markers(id, many(3000));
+        taken();
+        check(same(await shown(), few));
+        check(same(taken(), ["Transparent Marker Buffer"]), "more markers");
+        for (const asset of assets) {
+            renderer.set_asset_opacity(asset, 0.5);
+        }
+        check(same(await shown(), few));
+        check(same(taken(), ["Transparent Asset Buffer"]), "more instances");
+    });
+}
+
 const TEST_CASES = [
     module_exports_its_classes,
     point_i_has_the_voxelizer_interface,
@@ -2162,6 +2292,9 @@ const TEST_CASES = [
     renderer_draws_markers,
     renderer_marker_arguments_are_checked,
     renderer_destroys_replaced_marker_buffers,
+    renderer_opacity_blends,
+    renderer_opacity_arguments_are_checked,
+    renderer_destroys_replaced_transparent_buffers,
 ];
 
 process.exit(await main(TEST_CASES));

@@ -6,11 +6,12 @@ use cgmath::Point3;
 use r3v_renderer::{
     Camera, Renderer,
     camera::OrbitCamera,
+    geometry::{RealTwist, Vector3D},
     markers::{MarkerShape, MarkersDescription},
     mesh::Mesh,
     renderer::{
-        DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring, WgpuAccelerated,
-        WgpuAcceleratedConfiguration,
+        DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, MAX_TRANSPARENT_INSTANCES,
+        TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration,
     },
     shapes,
 };
@@ -101,6 +102,7 @@ fn spheres(xs: &[f32], diameter: f32, colors: Vec<[f32; 3]>) -> MarkersDescripti
         scales: vec![diameter],
         colors,
         orientations: None,
+        opacity: 1.0,
     }
 }
 
@@ -180,6 +182,7 @@ fn arrow_points_along_its_orientation() {
         scales: vec![3.0],
         colors: vec![GREEN],
         orientations,
+        opacity: 1.0,
     };
     let id = renderer.create_markers(arrow(None));
     let ([width, height], [head_column, _]) = arrow_extent(&render(&mut renderer));
@@ -228,6 +231,7 @@ fn update_markers_changes_the_count() {
             scales: vec![0.5, 1.5],
             colors: vec![RED, BLUE],
             orientations: None,
+            opacity: 1.0,
         },
     );
     let frame = render(&mut renderer);
@@ -281,4 +285,108 @@ fn removed_markers_are_not_drawn() {
     assert!(third > second, "{third} after {second}");
     renderer.remove_markers(third);
     assert_eq!(render(&mut renderer), asset_only);
+}
+
+/// Cubes one above the other in the middle of the view, one per height.
+fn stack(heights: &[f32], colors: Vec<[f32; 3]>, opacity: f32) -> MarkersDescription {
+    MarkersDescription {
+        shape: MarkerShape::Cube,
+        positions: heights.iter().map(|&y| [0.0, y, 0.0]).collect(),
+        scales: vec![0.5],
+        colors,
+        orientations: None,
+        opacity,
+    }
+}
+
+fn middle(frame: &[u8]) -> [u8; 3] {
+    pixel(frame, SIZE / 2, SIZE / 2)
+}
+
+const HALF: u8 = 188; // of a full channel in linear space, in sRGB
+const QUARTER: u8 = 137;
+
+#[track_caller]
+fn assert_within(actual: [u8; 3], expected: [u8; 3]) {
+    assert!(
+        actual
+            .iter()
+            .zip(&expected)
+            .all(|(a, e)| a.abs_diff(*e) <= 3),
+        "{actual:?}, expected {expected:?}"
+    );
+}
+
+#[test]
+fn transparent_markers_blend_in_depth_order() {
+    let _gpu = gpu_lock();
+    // Markers of one set, in either order
+    for (heights, colors) in [([2.0, 0.0], [RED, BLUE]), ([0.0, 2.0], [BLUE, RED])] {
+        let mut renderer = renderer();
+        let id = renderer.create_markers(stack(&heights, colors.to_vec(), 0.5));
+        assert_within(middle(&render(&mut renderer)), [HALF, 0, QUARTER]);
+        renderer.update_markers(id, stack(&heights, colors.to_vec(), 1.0));
+        assert_within(middle(&render(&mut renderer)), [255, 0, 0]);
+        renderer.update_markers(id, stack(&heights, colors.to_vec(), 0.0));
+        assert_eq!(middle(&render(&mut renderer)), [0; 3]);
+    }
+    // Two sets of different shapes and opacities, the near one made first
+    let mut renderer = renderer();
+    let sphere = |opacity| MarkersDescription {
+        shape: MarkerShape::Sphere,
+        ..stack(&[0.0], vec![BLUE], opacity)
+    };
+    let far = renderer.create_markers(sphere(0.375));
+    // The rest that a cube of opacity 0.25 leaves of a sphere of 0.5
+    let blue = middle(&render(&mut renderer))[2];
+    renderer.remove_markers(far);
+    renderer.create_markers(stack(&[2.0], vec![RED], 0.25));
+    renderer.create_markers(sphere(0.5));
+    assert_within(middle(&render(&mut renderer)), [QUARTER, 0, blue]);
+}
+
+#[test]
+fn transparent_markers_sort_with_transparent_assets() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // An asset between the markers of one set
+    renderer.create_markers(stack(&[2.0, 0.0], vec![RED, BLUE], 0.5));
+    let asset = renderer.upload_asset(
+        Mesh {
+            triangles: shapes::cuboid([0.5; 3]),
+            uvs: None,
+        },
+        1,
+    )[0];
+    let mut transform = RealTwist::identity();
+    transform.linear = Vector3D {
+        x: 0.0,
+        y: 1.0,
+        z: 0.0,
+    };
+    renderer.set_asset_transform(asset, transform);
+    renderer.set_asset_color(asset, GREEN);
+    renderer.set_asset_opacity(asset, 0.5);
+    // Half of red, a quarter of green and an eighth of blue, which is 99
+    assert_within(middle(&render(&mut renderer)), [HALF, QUARTER, 99]);
+}
+
+#[test]
+fn more_transparent_markers_than_the_sort_takes_are_drawn_by_set() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // Out of view but for the first one
+    let mut many = stack(&vec![-5.0; MAX_TRANSPARENT_INSTANCES], vec![BLUE], 0.5);
+    many.shape = MarkerShape::Cube;
+    for position in &mut many.positions[1..] {
+        *position = [0.0, -5.0, 500.0];
+    }
+    many.positions[0] = [0.0, 0.0, 0.0];
+    renderer.create_markers(many);
+    assert_within(middle(&render(&mut renderer)), [0, 0, HALF]);
+    // One too many: whole sets are sorted, the big one is the farther one
+    let near = renderer.create_markers(stack(&[2.0], vec![RED], 0.5));
+    assert_within(middle(&render(&mut renderer)), [HALF, 0, QUARTER]);
+    renderer.remove_markers(near);
+    assert_within(middle(&render(&mut renderer)), [0, 0, HALF]);
 }

@@ -38,6 +38,35 @@ pub fn destroy_texture(queue: &wgpu::Queue, texture: wgpu::Texture) {
     texture.destroy();
 }
 
+/// The color target of a pipeline drawing into `format`. A transparent one
+/// blends by the alpha the shader returns, which leaves the frame opaque.
+pub fn color_target(
+    format: wgpu::TextureFormat,
+    transparent: bool,
+) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(if transparent {
+            wgpu::BlendState::ALPHA_BLENDING
+        } else {
+            wgpu::BlendState::REPLACE
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    })
+}
+
+/// The depth test of a pipeline. A transparent one is hidden by what is in
+/// front, but hides nothing itself.
+pub fn depth_state(transparent: bool) -> Option<wgpu::DepthStencilState> {
+    Some(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(!transparent),
+        depth_compare: Some(wgpu::CompareFunction::Less),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    })
+}
+
 pub fn create_draw_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vertex Arena Draw Buffer"),

@@ -12,6 +12,7 @@
 - [Grids](#grids)
 - [Lines](#lines)
 - [Markers](#markers)
+- [Transparency](#transparency)
 - [Camera](#camera)
 
 ## The building blocks
@@ -174,8 +175,10 @@ renderer.clear_geometry_layer(1);                         // drop every chunk of
   and tint stay.
 - A layer number from `MAX_GEOMETRY_LAYERS` on panics in Rust (`RangeError` in
   JavaScript).
+- `set_geometry_layer_opacity(layer, opacity)` makes a layer
+  [transparent](#transparency).
 - `drawn_chunks()` counts the chunks of visible layers only, both the drawn
-  ones and the total.
+  ones and the total. A layer of opacity 0 counts as hidden.
 - Layers are drawn one after the other, in layer order, with the depth buffer
   shared. They are kept apart by number, not by drawing order.
 
@@ -193,6 +196,7 @@ let ids = renderer.upload_asset(mesh, 2);                       // two instances
 renderer.set_asset_transform(ids[0], twist);                    // RealTwist: position + quaternion
 renderer.set_asset_color(ids[1], [1.0, 0.5, 0.0]);
 renderer.set_asset_visibility(ids[1], false);
+renderer.set_asset_opacity(ids[0], 0.4);                        // a ghost, 1.0 is opaque
 ```
 
 - `stl::read_file` / `read_bytes` and `obj::read_file` / `read_bytes` load a
@@ -220,7 +224,8 @@ renderer.remove_asset(ids[0]);            // the asset goes, ids[1] with it
 - `remove_asset(id)` removes the asset `id` belongs to, with all its instances.
   Any of its ids will do.
 - `update_asset(id, mesh)` replaces the geometry of that asset, with any number
-  of triangles. Instance ids, transforms, colors, visibility and textures stay;
+  of triangles. Instance ids, transforms, colors, opacity, visibility and
+  textures stay;
   the texture coordinates are those of the new mesh. To only move an instance,
   set its transform instead.
 - A removed or never returned id panics in Rust (`RangeError` in JavaScript,
@@ -289,6 +294,7 @@ let path = renderer.create_line_strip(LineDescription {
     colors: vec![[1.0, 0.5, 0.0]],  // one for the strip, or one per point
     width_px: 3.0,                  // on the screen, at any distance
     depth_test: true,               // voxels and meshes in front hide it
+    opacity: 1.0,                   // opaque
 });
 renderer.update_line_strip(path, longer_description);  // replaces everything
 renderer.remove_line_strip(path);
@@ -299,10 +305,11 @@ renderer.remove_line_strip(path);
 | `points` | World coordinates, each finite, at most `MAX_LINE_POINTS` (2^20). Fewer than 2 points draw nothing, which is not an error |
 | `colors` | sRGB, components in 0..1. Exactly one color for the whole strip, or one per point; between two points the color is interpolated in linear space |
 | `width_px` | From 1 to `MAX_LINE_WIDTH_PX` (32) pixels, constant on the screen whatever the distance |
-| `depth_test` | True: voxels and meshes in front of the strip hide it, and strips hide each other by depth. False: drawn over everything drawn before |
+| `depth_test` | True: voxels and meshes in front of the strip hide it, and strips hide each other by depth. False: drawn over everything drawn before, transparent things included |
+| `opacity` | From 0 (draws nothing) to 1 (opaque), see [Transparency](#transparency) |
 
-- Strips are drawn after the voxels, the meshes and the grids, in the order they
-  were created. Ids count up from 0 and are never reused.
+- Opaque strips are drawn after the voxels, the meshes and the grids, in the order
+  they were created. Ids count up from 0 and are never reused.
 - `update_line_strip` takes a whole description and uploads all the points:
   call it when the path changed, not every frame. A frame uploads nothing
   for strips.
@@ -330,6 +337,7 @@ let goals = renderer.create_markers(MarkersDescription {
     scales: vec![0.5],                 // one for all, or one per marker
     colors: vec![[1.0, 0.5, 0.0]],     // sRGB, one for all or one per marker
     orientations: None,                // or a quaternion x, y, z, w per marker
+    opacity: 1.0,                      // of the whole set, 1.0 is opaque
 });
 renderer.update_markers(goals, other_description); // replaces everything
 renderer.remove_markers(goals);
@@ -342,6 +350,7 @@ renderer.remove_markers(goals);
 | `scales` | In meters, finite and at least 0: the diameter of a sphere, the edge of a cube, both the base diameter and the length of a cone, the length of an arrow (its head is 0.4 of that across). One value or one per marker |
 | `colors` | sRGB, components in 0..1. One color or one per marker |
 | `orientations` | `None`, or one quaternion x, y, z, w per marker, which is normalized. Finite and not all zeros |
+| `opacity` | Of all markers of the set, from 0 (draws nothing) to 1 (opaque), see [Transparency](#transparency) |
 
 - Markers are lit like meshes and hide and are hidden by everything else by
   depth. They are drawn after the voxels and the meshes, before grids and lines.
@@ -349,7 +358,7 @@ renderer.remove_markers(goals);
   instances do not affect each other. Ids count up from 0 and are never reused.
 - `update_markers` takes a whole description and uploads all markers, any
   number up to the limit and any shape. To hide a set, update it to no markers
-  or remove it.
+  or to opacity 0, or remove it.
 - A description with a value that is not finite or out of range, a number of
   scales or colors that is neither 1 nor the number of markers, another number
   of orientations than of markers or too many markers panics in Rust
@@ -357,6 +366,63 @@ renderer.remove_markers(goals);
   was removed or never made. `MarkersDescription::validate` tells why.
 - In JavaScript `positions`, `scales`, `colors` and `orientations` are flat
   `Float32Array`s (`3 * n`, `n`, `3 * n` and `4 * n` numbers), or arrays.
+
+## Transparency
+
+Asset instances, voxel layers, line strips and marker sets have an opacity from
+0 to 1: a ghost of the robot at a planned pose, a crop box to look into, a
+safety zone.
+
+```rust
+renderer.set_asset_opacity(ghost, 0.4);
+renderer.set_geometry_layer_opacity(1, 0.5);
+// and `opacity` in LineDescription and MarkersDescription
+```
+
+- 1 is opaque and the default, drawn exactly as without any of this. 0 draws
+  nothing. An opacity outside 0..=1 or NaN panics in Rust (`RangeError` in
+  JavaScript, where nothing is changed).
+- The opacity belongs to the object: updating the geometry of an asset, clearing
+  a layer or changing a color or a texture keeps it. Hiding works at any opacity.
+- Blending is in linear space: half of white over black is 188 in sRGB.
+
+A frame is drawn in this order:
+
+1. Everything opaque: voxels, meshes, markers, grids, line strips.
+2. Everything transparent, sorted by distance from the camera, the farthest
+   first. It is hidden by opaque things in front of it, but hides nothing itself.
+3. The line strips with `depth_test: false`, opaque and transparent ones, in the
+   order they were created: they are over everything.
+
+Without anything transparent in the scene, the opaque strips of step 3 are drawn
+among the other strips in step 1, all in the order they were created. The
+difference shows only where a strip with a depth test crosses one that was
+created before it and has none.
+
+What is sorted, all in one list, and by which distance:
+
+| | Sorted by |
+|---|---|
+| Asset instances, each one | Its position (the origin of the mesh) |
+| Markers, each one | Its position |
+| Voxel layers, each chunk | The center of the box around its triangles |
+| Line strips, each one | The center of the box around its points |
+
+- One distance for a whole object is a simplification. Large or long ones that
+  pass through each other may blend in the wrong order, but nothing disappears.
+- The triangles of one mesh or chunk are not sorted. Surfaces of it that lie one
+  behind the other all show, the order in which they blend depends on the mesh.
+- Consecutive segments of a strip blend once where they overlap, however close
+  the points are. Where a strip crosses itself it is less transparent.
+- Up to `renderer::MAX_TRANSPARENT_INSTANCES` (65536) things are sorted for a
+  frame. Above this, the farthest are drawn unsorted before the nearest 65536. When
+  the transparent markers alone are more than that, they are sorted set by set,
+  by the center of the box around each set, and the markers of a set are drawn in
+  the order they were given.
+- Sorting and uploading the transparent instances is done again for every frame:
+  a few milliseconds of CPU time at the limit, and nothing without them.
+  Instances of one mesh and texture, and markers of one shape, share a draw call
+  when nothing else lies between them. Opaque things cost what they did before.
 
 ## Camera
 

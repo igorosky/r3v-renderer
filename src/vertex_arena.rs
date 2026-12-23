@@ -6,6 +6,7 @@ use wgpu::util::DrawIndirectArgs;
 use crate::camera::Frustum;
 use crate::geometry::{DiscretePoint, Vertex};
 use crate::renderer::MAX_GEOMETRY_LAYERS;
+use crate::transparency::center;
 use crate::wgpu_utils::*;
 
 /// Chunks are keyed by layer and chunk index, so layers can hold chunks of
@@ -132,6 +133,38 @@ impl VertexArena {
     /// per layer that has some, in layer order.
     pub fn layer_ranges(&self) -> &[(u32, Range<u32>)] {
         &self.layer_ranges
+    }
+
+    /// The chunks of the layers in `layers` (a mask with a bit per layer) that
+    /// touch `frustum`, or all of them without one, to be drawn one by one:
+    /// the layer, the vertices and the center of each, in layer order.
+    pub fn chunks_in_view(
+        &self,
+        frustum: Option<&Frustum>,
+        layers: u64,
+    ) -> Vec<(u32, Range<u32>, [f32; 3])> {
+        if self.chunk_count(layers) == 0 {
+            return Vec::new();
+        }
+        let mut chunks: Vec<_> = self
+            .draws
+            .iter()
+            .zip(&self.draw_bounds)
+            .zip(&self.draw_owners)
+            .filter(|&((_, bounds), &(layer, _))| {
+                layers >> layer & 1 != 0
+                    && frustum.is_none_or(|frustum| frustum.intersects_box(bounds.min, bounds.max))
+            })
+            .map(|((draw, bounds), &(layer, _))| {
+                (
+                    layer,
+                    draw.first_vertex..draw.first_vertex + draw.vertex_count,
+                    center(&[bounds.min, bounds.max]),
+                )
+            })
+            .collect();
+        chunks.sort_by_key(|&(layer, ..)| layer);
+        chunks
     }
 
     /// Picks the chunks to draw into `visible_buffer`: those of the layers in
@@ -831,6 +864,46 @@ mod tests {
         assert_eq!(uploads(&mut harness, ALL_LAYERS), (1, 1));
         // The draws stay right after all of it
         harness.finish_and_check();
+    }
+
+    #[test]
+    fn chunks_in_view_come_in_layer_order_with_their_centers() {
+        use crate::{Camera, camera::OrbitCamera};
+
+        let mut harness = Harness::new();
+        let frustum = OrbitCamera::default().get_state(1.0).frustum();
+        let boxes = [
+            (3, 1, [-1.0, -1.0, -1.0], [1.0, 1.0, 0.0]),
+            (1, 1, [0.0; 3], [1.0; 3]),
+            (1, 2, [50.0; 3], [60.0; 3]),
+            (2, 1, [0.0; 3], [1.0; 3]),
+        ];
+        for (layer, chunk, min, max) in boxes {
+            harness.arena.set_chunk(
+                &harness.gpu.device,
+                &harness.gpu.queue,
+                layer,
+                index(chunk),
+                &box_vertices(min, max, 0.0),
+            );
+        }
+        let picked = |frustum, layers| -> Vec<(u32, usize, [f32; 3])> {
+            harness
+                .arena
+                .chunks_in_view(frustum, layers)
+                .into_iter()
+                .map(|(layer, vertices, center)| (layer, vertices.len(), center))
+                .collect()
+        };
+        assert_eq!(
+            picked(Some(&frustum), 1 << 1 | 1 << 3),
+            [(1, 24, [0.5; 3]), (3, 24, [0.0, 0.0, -0.5])]
+        );
+        assert_eq!(
+            picked(None, 1 << 1),
+            [(1, 24, [0.5; 3]), (1, 24, [55.0; 3])]
+        );
+        assert!(picked(None, 1 << 5).is_empty());
     }
 
     #[test]

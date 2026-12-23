@@ -112,6 +112,7 @@ struct ReadmeDoctests;
 mod bindings;
 mod hypsometric_colormap;
 mod range_allocator;
+mod transparency;
 mod turbo_colormap;
 mod vertex_arena;
 mod wgpu_utils;
@@ -242,6 +243,11 @@ pub trait Renderer {
     /// Draws `layer` in one flat color, sRGB with components in 0..1, still
     /// lit, instead of by the colormap. `None` goes back to the colormap.
     fn set_geometry_layer_color(&mut self, layer: u32, color: Option<[f32; 3]>);
+    /// Sets how much `layer` covers what is behind it, from 0 (not drawn) to 1
+    /// (opaque, the default). Below 1 it is drawn after everything opaque and
+    /// blended, see `renderer::MAX_TRANSPARENT_INSTANCES`. Panics for a layer
+    /// beyond the maximum and for an opacity outside 0..=1.
+    fn set_geometry_layer_opacity(&mut self, layer: u32, opacity: f32);
     /// Uploads a mesh and returns the ids of its `instances` instances. They are
     /// visible and placed at the origin of the world.
     fn upload_asset(
@@ -253,8 +259,8 @@ pub trait Renderer {
     /// are never reused. Panics for an id that was removed or never made.
     fn remove_asset(&mut self, instance_id: Self::AssetInstanceId);
     /// Replaces the geometry of the asset `instance_id` belongs to. Instance
-    /// ids, transforms, colors, visibility and textures stay. Panics for an id
-    /// that was removed or never made.
+    /// ids, transforms, colors, opacity, visibility and textures stay. Panics
+    /// for an id that was removed or never made.
     fn update_asset(
         &mut self,
         instance_id: Self::AssetInstanceId,
@@ -271,6 +277,12 @@ pub trait Renderer {
     /// Sets the color of an instance, linear RGB with each component in 0..1. It
     /// is multiplied with the texture. Instances start white.
     fn set_asset_color(&mut self, instance_id: Self::AssetInstanceId, color: [f32; 3]);
+    /// Sets how much an instance covers what is behind it, from 0 (not drawn)
+    /// to 1 (opaque, as instances start). Below 1 it is drawn after everything
+    /// opaque and blended, the farthest from the camera first, by the origin
+    /// of the instance. Panics for an id that was removed or never made and
+    /// for an opacity outside 0..=1.
+    fn set_asset_opacity(&mut self, instance_id: Self::AssetInstanceId, opacity: f32);
     /// Uploads a texture of 8 bit sRGB RGBA pixels, rows from the top. `rgba`
     /// holds `width * height * 4` bytes.
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Self::TextureId;

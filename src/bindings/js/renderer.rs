@@ -117,8 +117,17 @@ fn vectors<const N: usize>(value: &JsValue, max: usize, what: What) -> Result<Ve
         .collect()
 }
 
-/// A `LineDescription`: every field is required. Whether the values are
-/// valid is for `LineDescription::validate`.
+/// The `opacity` of a description, 1 when it is left out.
+fn opacity_property(value: &JsValue, what: What) -> Result<f32> {
+    if property(value, "opacity", what)?.is_undefined() {
+        Ok(1.0)
+    } else {
+        f32_property(value, "opacity", what)
+    }
+}
+
+/// A `LineDescription`: every field but `opacity` is required. Whether the
+/// values are valid is for `LineDescription::validate`.
 fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
     let points = property(value, "points", what)?;
     let colors = property(value, "colors", what)?;
@@ -135,6 +144,7 @@ fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
                 describe(&depth_test)
             ))
         })?,
+        opacity: opacity_property(value, what)?,
     })
 }
 
@@ -175,8 +185,8 @@ fn marker_shape(value: &JsValue, what: What) -> Result<MarkerShape> {
     })
 }
 
-/// A `MarkersDescription`: every field but `orientations` is required. Whether
-/// the values are valid is for `MarkersDescription::validate`.
+/// A `MarkersDescription`: every field but `orientations` and `opacity` is
+/// required. Whether the values are valid is for `MarkersDescription::validate`.
 fn markers_description(value: &JsValue, what: What) -> Result<MarkersDescription> {
     let shape = property(value, "shape", what)?;
     let positions = property(value, "positions", what)?;
@@ -196,6 +206,7 @@ fn markers_description(value: &JsValue, what: What) -> Result<MarkersDescription
                 format!("{}.orientations", what())
             })?)
         },
+        opacity: opacity_property(value, what)?,
     })
 }
 
@@ -570,6 +581,20 @@ impl JsWgpuRenderer {
         self.with(|renderer| Ok(renderer.set_geometry_layer_color(layer, color)?))
     }
 
+    /// `Renderer::set_geometry_layer_opacity`: how much layer `layer` covers
+    /// what is behind it, from 0 (not drawn) to 1 (opaque, the default). Below
+    /// 1 it is drawn blended, after everything opaque. `RangeError` unless the
+    /// layer is 0 to 63 and the opacity between 0 and 1.
+    pub fn set_geometry_layer_opacity(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] opacity: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        let opacity = number(&opacity, &|| "opacity".to_owned())? as f32;
+        self.with(|renderer| Ok(renderer.set_geometry_layer_opacity(layer, opacity)?))
+    }
+
     /// `WgpuAccelerated::set_environment_visible`: hides or shows the voxel
     /// geometry, which is kept and updated while hidden.
     pub fn set_environment_visible(&self, visible: bool) -> Result<()> {
@@ -615,7 +640,7 @@ impl JsWgpuRenderer {
 
     /// `Renderer::update_asset`: replaces the geometry of the asset
     /// `instance_id` belongs to with a copy of `mesh`. Instance ids,
-    /// transforms, colors and visibility stay. `RangeError` for an id that was
+    /// transforms, colors, opacity and visibility stay. `RangeError` for an id that was
     /// never returned by `upload_asset` or whose asset was removed.
     pub fn update_asset(
         &self,
@@ -659,6 +684,21 @@ impl JsWgpuRenderer {
         self.with(|renderer| Ok(renderer.set_asset_color(instance_id, color)?))
     }
 
+    /// `Renderer::set_asset_opacity`: how much an instance covers what is
+    /// behind it, from 0 (not drawn) to 1 (opaque, as instances start). Below
+    /// 1 it is drawn blended, after everything opaque, the farthest from the
+    /// camera first. `RangeError` for an opacity outside 0..1 and for an id
+    /// that was never returned by `upload_asset` or whose asset was removed.
+    pub fn set_asset_opacity(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] opacity: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        let opacity = number(&opacity, &|| "opacity".to_owned())? as f32;
+        self.with(|renderer| Ok(renderer.set_asset_opacity(instance_id, opacity)?))
+    }
+
     /// `Renderer::create_grid`: adds a grid and returns its id. Ids count up
     /// from 0 and are not reused. `RangeError` for a negative or non finite
     /// size, a resolution that is not positive, color components outside
@@ -700,11 +740,12 @@ impl JsWgpuRenderer {
     /// arrays of 3 numbers, in the world, Y up) with `colors` (sRGB between 0
     /// and 1: one color for the whole strip or one per point, in either
     /// form), `width_px` wide on the screen (1 to 32) and hidden by what is
-    /// in front of it when `depth_test` is true. Returns its id; ids count up
+    /// in front of it when `depth_test` is true. `opacity`, 1 when left out, is
+    /// between 0 (not drawn) and 1 (opaque). Returns its id; ids count up
     /// from 0 and are not reused. Fewer than 2 points draw nothing.
     /// `RangeError` (and nothing is changed) for a coordinate that is not
     /// finite, a number of colors that is neither 1 nor the number of points,
-    /// a color component outside 0..1, a width outside 1..32 or more than
+    /// a color component or opacity outside 0..1, a width outside 1..32 or more than
     /// 2**20 points; `TypeError` for fields of the wrong type or missing.
     pub fn create_line_strip(
         &self,
@@ -744,7 +785,8 @@ impl JsWgpuRenderer {
     /// coordinates, in the world, Y up). `scales` is the edge, diameter or
     /// arrow length in meters and `colors` are sRGB between 0 and 1, both one
     /// for all markers or one per marker; `orientations`, which may be left
-    /// out, a quaternion x, y, z, w per marker. Returns its id; ids count up
+    /// out, a quaternion x, y, z, w per marker, and `opacity`, 1 when left out,
+    /// is between 0 (not drawn) and 1 (opaque). Returns its id; ids count up
     /// from 0, apart from the ids of assets and other things, and are not
     /// reused. `RangeError` (and nothing is changed) for an unknown shape, a
     /// length that does not fit, a value that is not finite or out of range or
