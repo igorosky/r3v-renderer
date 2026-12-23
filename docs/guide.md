@@ -320,8 +320,8 @@ renderer.remove_line_strip(path);
 
 Many markers of one shape, such as goals, samples or waypoints, set in one
 call. A set is one buffer and one draw call, and changing all of its markers
-is one upload. The vertex cost still grows with the number of markers, each
-one draws the whole mesh of the shape.
+is one upload. The vertex cost still grows with the number of markers, since
+each one draws the whole mesh of the shape.
 
 ```rust
 let goals = renderer.create_markers(MarkersDescription {

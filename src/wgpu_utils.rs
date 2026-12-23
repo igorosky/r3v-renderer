@@ -31,6 +31,13 @@ pub fn replace_buffer(queue: &wgpu::Queue, buffer: &mut wgpu::Buffer, new: wgpu:
     destroy_buffer(queue, std::mem::replace(buffer, new));
 }
 
+/// Frees `texture`, for the same reason and in the same way as
+/// `destroy_buffer`.
+pub fn destroy_texture(queue: &wgpu::Queue, texture: wgpu::Texture) {
+    queue.submit([]);
+    texture.destroy();
+}
+
 pub fn create_draw_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vertex Arena Draw Buffer"),

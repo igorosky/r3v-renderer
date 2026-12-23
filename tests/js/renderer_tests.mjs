@@ -1204,6 +1204,28 @@ async function renderer_destroys_replaced_output_buffers() {
     });
 }
 
+async function renderer_destroys_replaced_textures() {
+    const renderer = await makeRenderer(32, 32);
+    renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const camera = new rr.OrbitCamera();
+    const destroyed = [];
+    const taken = () => destroyed.splice(0).sort();
+    const { destroy } = GPUTexture.prototype;
+    GPUTexture.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    try {
+        check(lit(await renderNow(renderer, camera, 32, 32), 32, 16, 16));
+        check(same(taken(), []), "nothing replaced");
+        renderer.configure(new rr.WgpuRendererConfiguration(16, 8));
+        check(lit(await renderNow(renderer, camera, 16, 8), 16, 8, 4));
+        check(same(taken(), ["Depth Texture", "Render Texture"]), "resize");
+    } finally {
+        GPUTexture.prototype.destroy = destroy;
+    }
+}
+
 async function renderer_destroys_replaced_geometry_buffers() {
     const [w, h] = [64, 64];
     const renderer = await makeRenderer(w, h);
@@ -2117,6 +2139,7 @@ const TEST_CASES = [
     renderer_update_asset_checks_arguments,
     renderer_destroys_replaced_asset_buffers,
     renderer_destroys_replaced_output_buffers,
+    renderer_destroys_replaced_textures,
     renderer_destroys_replaced_geometry_buffers,
     renderer_resize_restarts_readback,
     renderer_is_busy_while_rendering,

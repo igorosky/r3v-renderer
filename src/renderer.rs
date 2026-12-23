@@ -169,7 +169,7 @@ struct RenderTargets {
     height: u32,
     render_texture: wgpu::Texture,
     render_texture_view: wgpu::TextureView,
-    _depth_texture: wgpu::Texture,
+    depth_texture: wgpu::Texture,
     depth_texture_view: wgpu::TextureView,
     output_buffers: [wgpu::Buffer; 2],
     padded_bytes_per_row: u32,
@@ -1262,14 +1262,18 @@ impl WgpuAccelerated {
             height: config.height,
             render_texture: texture,
             render_texture_view: texture_view,
-            _depth_texture: depth_texture,
+            depth_texture,
             depth_texture_view,
             output_buffers: [create_output_buffer(), create_output_buffer()],
             padded_bytes_per_row,
             unpadded_bytes_per_row,
         });
-        for buffer in old_targets.into_iter().flat_map(|old| old.output_buffers) {
-            destroy_buffer(&self.state.queue, buffer);
+        if let Some(old) = old_targets {
+            for buffer in old.output_buffers {
+                destroy_buffer(&self.state.queue, buffer);
+            }
+            destroy_texture(&self.state.queue, old.render_texture);
+            destroy_texture(&self.state.queue, old.depth_texture);
         }
         self.frame_index = 0;
     }
@@ -1388,11 +1392,14 @@ impl WgpuAccelerated {
         targets
             .surface
             .configure(&self.state.device, &targets.config);
-        targets.depth = Some(create_depth_texture(
+        let depth = create_depth_texture(
             &self.state.device,
             configuration.width,
             configuration.height,
-        ));
+        );
+        if let Some((old, _)) = targets.depth.replace(depth) {
+            destroy_texture(&self.state.queue, old);
+        }
     }
 
     /// Draws a frame seen by `camera_state` into the surface of a renderer
