@@ -12,6 +12,7 @@
 - [Grids](#grids)
 - [Lines](#lines)
 - [Markers](#markers)
+- [Billboards](#billboards)
 - [Transparency](#transparency)
 - [Camera](#camera)
 
@@ -235,9 +236,10 @@ renderer.set_asset_texture(ground, map);                      // null takes it o
   Anything else panics in Rust (`RangeError` in JavaScript, where nothing is
   changed).
 - An instance has one texture or none (white). Instances can share one. The color of the instance multiplies it.
-- The alpha of a texture is ignored: a transparent pixel of an image shows its
-  color. How much an instance covers what is behind it is its
+- On a mesh the alpha of a texture is ignored: a transparent pixel of an image
+  shows its color. How much an instance covers what is behind it is its
   [opacity](#transparency) alone, for the whole instance.
+  [Billboards](#billboards) do use the alpha.
 - Texture coordinates are those of the mesh (`Mesh::uvs`, `new Mesh(triangles,
   uvs)` with a `Float32Array` of `u0 v0 u1 v1 u2 v2` per triangle), `(0, 0)`
   the top left corner of the texture. Without them the texture is projected on
@@ -250,7 +252,8 @@ renderer.set_asset_texture(ground, map);                      // null takes it o
   in. There are no mipmaps: a large image seen small may shimmer.
 - Texture ids count up from 1 and are never reused. A removed or never returned
   id panics in Rust (`RangeError` in JavaScript). `remove_texture` frees the
-  GPU memory, and the instances that had the texture are left without one.
+  GPU memory, and the instances and billboards that had the texture are left
+  without one.
 - `update_texture` uploads the whole image: call it when the image changed, not
   every frame.
 
@@ -416,16 +419,91 @@ renderer.remove_markers(goals);
 - In JavaScript `positions`, `scales`, `colors` and `orientations` are flat
   `Float32Array`s (`3 * n`, `n`, `3 * n` and `4 * n` numbers), or arrays.
 
+## Billboards
+
+Textured rectangles that always face the camera, such as labels, icons or sample
+tags. The renderer has no fonts: draw the text of the labels into one image (a
+texture atlas, e.g. with a 2D canvas), upload it as a [texture](#textures) and
+give each billboard its region of it.
+
+```rust
+let atlas = renderer.upload_texture(width, height, &rgba);
+let labels = renderer.create_billboards(BillboardsDescription {
+    texture: Some(atlas),              // or None: rectangles in their colors
+    positions: vec![[1.0, 1.0, 0.0], [2.0, 1.0, 1.0]], // centers, world, Y up
+    sizes: vec![[64.0, 16.0]],         // one for all, or one per billboard
+    size_in_pixels: true,              // false: meters
+    uv_rects: vec![[0.0, 0.0, 0.5, 0.25], [0.5, 0.0, 1.0, 0.25]],
+    colors: vec![[1.0; 3]],            // sRGB, multiplies the texture
+    opacity: 1.0,
+    depth_test: true,                  // false: over everything
+});
+renderer.update_billboards(labels, other_description); // replaces everything
+renderer.remove_billboards(labels);
+```
+
+In JavaScript the description is a plain object with the same names, `texture`,
+`uv_rects` and `opacity` may be left out:
+
+```js
+const canvas = new OffscreenCanvas(256, 64);
+const context = canvas.getContext("2d");
+context.fillStyle = "white";
+context.font = "24px sans-serif";
+context.fillText("goal", 4, 24);
+const atlas = renderer.upload_texture(256, 64, context.getImageData(0, 0, 256, 64).data);
+const labels = renderer.create_billboards({
+    texture: atlas, positions: [[1, 1, 0]], sizes: [[64, 32]], size_in_pixels: true,
+    uv_rects: [[0, 0, 0.25, 0.5]], colors: [[1, 1, 1]], depth_test: false,
+});
+```
+
+| Field | Meaning |
+|---|---|
+| `texture` | A texture of `upload_texture`, or `None` |
+| `positions` | World coordinates of the centers, each finite, at most `MAX_BILLBOARDS` (`billboards::MAX_BILLBOARDS`, 2^16). None draws nothing |
+| `sizes` | Width and height, finite and at least 0. One pair or one per billboard |
+| `size_in_pixels` | True: pixels of the frame, the same at any distance. False: meters |
+| `uv_rects` | `u0 v0 u1 v1`, finite, `(0, 0)` the top left corner of the texture and `(u0, v0)` that of the billboard. None for the whole texture, one for all or one per billboard |
+| `colors` | sRGB, components in 0..1, multiplying the texture. One color or one per billboard |
+| `opacity` | Of all billboards of the set, from 0 (draws nothing) to 1, on top of the alpha of the texture |
+| `depth_test` | True: what is opaque and in front hides them. False: drawn over everything |
+
+- A billboard is a rectangle parallel to the screen around its position, with
+  the top of its region up. It is not lit.
+- Each pixel covers what is behind it by the alpha of the texture times the
+  opacity of the set, and is blended like everything
+  [transparent](#transparency), also at opacity 1. Clear parts hide nothing.
+  The alpha is not premultiplied, as `getImageData` gives it.
+- The texture is filtered linearly within the region: neighbors in an atlas do
+  not bleed in, and the color of a clear texel does not show at the edge of an
+  opaque one. A region beyond 0..1 repeats the texture, swapped corners mirror
+  it. There are no mipmaps: a billboard much smaller than its region shimmers,
+  so draw the atlas at about the size it is shown at. In pixels, a billboard as
+  large as its region is sharpest.
+- `update_texture` shows in the billboards at once. Removing the texture leaves
+  them without one: rectangles in their colors. Updating a set with a removed
+  or never made texture panics in Rust (`RangeError` in JavaScript).
+- Billboard ids are apart from all other ids, count up from 0 and are never
+  reused.
+- `update_billboards` takes a whole description. Changing billboards costs no
+  GPU memory: they are uploaded by the frames, sorted by distance.
+- A description with a value that is not finite or out of range, a number of
+  sizes, rects or colors that does not fit, too many billboards or an unknown
+  texture panics in Rust (`RangeError` in JavaScript, where nothing is
+  changed). So does an id that was removed or never made.
+  `BillboardsDescription::validate` tells why, except for the texture.
+
 ## Transparency
 
-Asset instances, voxel layers, line strips and marker sets have an opacity from
-0 to 1: a ghost of the robot at a planned pose, a crop box to look into, a
+Asset instances, voxel layers, line strips, marker sets and billboard sets have
+an opacity from 0 to 1: a ghost of the robot at a planned pose, a crop box to look into, a
 safety zone.
 
 ```rust
 renderer.set_asset_opacity(ghost, 0.4);
 renderer.set_geometry_layer_opacity(1, 0.5);
-// and `opacity` in LineDescription and MarkersDescription
+// and `opacity` in LineDescription, MarkersDescription and BillboardsDescription
 ```
 
 - 1 is opaque and the default, drawn exactly as without any of this. 0 draws
@@ -433,18 +511,22 @@ renderer.set_geometry_layer_opacity(1, 0.5);
   JavaScript, where nothing is changed).
 - The opacity belongs to the object: updating the geometry of an asset, clearing
   a layer or changing a color or a texture keeps it. Hiding works at any opacity.
-  The alpha of a [texture](#textures) has no part in it.
+  The alpha of a [texture](#textures) has no part in it, except for
+  [billboards](#billboards).
 - Blending is in linear space: half of white over black is 188 in sRGB.
 
 A frame is drawn in this order:
 
 1. Everything opaque: voxels, meshes, markers, grids, line strips.
-2. Everything transparent, sorted by distance from the camera, the farthest
-   first. It is hidden by opaque things in front of it, but hides nothing itself.
+2. Everything transparent and the billboards, sorted by distance from the
+   camera, the farthest first. It is hidden by opaque things in front of it, but
+   hides nothing itself.
 3. The line strips with `depth_test: false`, opaque and transparent ones, in the
    order they were created: they are over everything.
+4. The billboards with `depth_test: false`, the farthest first: they are over
+   the strips too.
 
-Without anything transparent in the scene, the opaque strips of step 3 are drawn
+Without anything in step 2, the opaque strips of step 3 are drawn
 among the other strips in step 1, all in the order they were created. The
 difference shows only where a strip with a depth test crosses one that was
 created before it and has none.
@@ -455,6 +537,7 @@ What is sorted, all in one list, and by which distance:
 |---|---|
 | Asset instances, each one | Its position (the origin of the mesh) |
 | Markers, each one | Its position |
+| Billboards, each one | Its position |
 | Voxel layers, each chunk | The center of the box around its triangles |
 | Line strips, each one | The center of the box around its points |
 
@@ -477,9 +560,11 @@ What is sorted, all in one list, and by which distance:
 - Sorting and uploading the transparent instances is done again for every frame,
   and nothing without them. The sort takes about 5 ms of CPU time for 65536
   things, measured natively in a release build without the upload, not in
-  WebAssembly. Instances of one mesh and texture, and markers of one shape, share
-  a draw call when nothing else lies between them. Opaque things cost what they
-  did before.
+  WebAssembly. Instances of one mesh and texture, markers of one shape and
+  billboards of one texture share a draw call when nothing else lies between
+  them. Opaque things cost what they did before.
+- The billboards without a depth test are sorted as a list of their own, up to
+  `MAX_TRANSPARENT_INSTANCES` of them too.
 - The buffers of the transparent instances keep the size of the largest frame so
   far. When the instances of a frame do not fit into the largest buffer of the
   GPU, the farthest are not drawn.

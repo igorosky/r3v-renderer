@@ -7,6 +7,7 @@ use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::{
+    billboards::{BillboardsDescription, MAX_BILLBOARDS},
     bindings::checked::CheckedRenderer,
     camera::CameraState,
     grid::GridDescription,
@@ -16,9 +17,9 @@ use crate::{
 };
 
 use super::{
-    Result, U32_MAX, What, describe, error, f32_property, flag_property, index, integer,
-    integer_property, mesh::JsMesh, number, numbers, object, property, range_error, string,
-    tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
+    Result, U32_MAX, What, boolean_property, describe, error, f32_property, flag_property, index,
+    integer, integer_property, mesh::JsMesh, number, numbers, object, property, range_error,
+    string, tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
 };
 
 fn terrain_coloring(value: &JsValue, what: What) -> Result<TerrainColoring> {
@@ -131,19 +132,12 @@ fn opacity_property(value: &JsValue, what: What) -> Result<f32> {
 fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
     let points = property(value, "points", what)?;
     let colors = property(value, "colors", what)?;
-    let depth_test = property(value, "depth_test", what)?;
     Ok(LineDescription {
         points: vectors(&points, MAX_LINE_POINTS, &|| format!("{}.points", what()))?,
         // At most one color per point
         colors: vectors(&colors, MAX_LINE_POINTS, &|| format!("{}.colors", what()))?,
         width_px: f32_property(value, "width_px", what)?,
-        depth_test: depth_test.as_bool().ok_or_else(|| {
-            type_error(format!(
-                "{}.depth_test is not a boolean (got {})",
-                what(),
-                describe(&depth_test)
-            ))
-        })?,
+        depth_test: boolean_property(value, "depth_test", what)?,
         opacity: opacity_property(value, what)?,
     })
 }
@@ -208,6 +202,45 @@ fn markers_description(value: &JsValue, what: What) -> Result<MarkersDescription
         },
         opacity: opacity_property(value, what)?,
     })
+}
+
+/// A `BillboardsDescription` and the id of its texture, which the renderer
+/// has yet to look up: `texture`, `uv_rects` and `opacity` may be left out.
+/// Whether the values are valid is for `BillboardsDescription::validate`.
+fn billboards_description(
+    value: &JsValue,
+    what: What,
+) -> Result<(BillboardsDescription, Option<u64>)> {
+    let texture = property(value, "texture", what)?;
+    let positions = property(value, "positions", what)?;
+    let sizes = property(value, "sizes", what)?;
+    let uv_rects = property(value, "uv_rects", what)?;
+    let colors = property(value, "colors", what)?;
+    let texture = if texture.is_undefined() || texture.is_null() {
+        None
+    } else {
+        Some(index(&texture, &|| format!("{}.texture", what()))?)
+    };
+    let description = BillboardsDescription {
+        texture: None,
+        positions: vectors(&positions, MAX_BILLBOARDS, &|| {
+            format!("{}.positions", what())
+        })?,
+        // At most one value per billboard
+        sizes: vectors(&sizes, MAX_BILLBOARDS, &|| format!("{}.sizes", what()))?,
+        size_in_pixels: boolean_property(value, "size_in_pixels", what)?,
+        uv_rects: if uv_rects.is_undefined() || uv_rects.is_null() {
+            Vec::new()
+        } else {
+            vectors(&uv_rects, MAX_BILLBOARDS, &|| {
+                format!("{}.uv_rects", what())
+            })?
+        },
+        colors: vectors(&colors, MAX_BILLBOARDS, &|| format!("{}.colors", what()))?,
+        opacity: opacity_property(value, what)?,
+        depth_test: boolean_property(value, "depth_test", what)?,
+    };
+    Ok((description, texture))
 }
 
 /// `renderer::WgpuAcceleratedConfiguration`: the frame size in pixels, the
@@ -775,8 +808,8 @@ impl JsWgpuRenderer {
         })
     }
 
-    /// `Renderer::remove_texture`: removes a texture, the instances that have
-    /// it are left without one. `RangeError` for a texture that does not exist
+    /// `Renderer::remove_texture`: removes a texture, the instances and
+    /// billboards that have it are left without one. `RangeError` for a texture that does not exist
     /// or was removed.
     pub fn remove_texture(
         &self,
@@ -909,6 +942,55 @@ impl JsWgpuRenderer {
     ) -> Result<()> {
         let id = index(&id, &|| "id".to_owned())?;
         self.with(|renderer| Ok(renderer.remove_markers(id)?))
+    }
+
+    /// `Renderer::create_billboards`: adds a set of billboards, textured
+    /// rectangles facing the camera, one at each of the `positions` (a flat
+    /// `Float32Array` of `3 * n` coordinates, in the world, Y up). `sizes` are
+    /// width and height, in pixels when `size_in_pixels` is true and else in
+    /// meters. `texture`, which may be left out, is an id of `upload_texture`,
+    /// and `uv_rects`, which may be left out too, the regions of it they show
+    /// (u0 v0 u1 v1). `colors` are sRGB between 0 and 1 and multiply the
+    /// texture; `sizes`, `uv_rects` and `colors` are one for all billboards or
+    /// one per billboard. `opacity`, 1 when left out, is between 0 and 1, and
+    /// without `depth_test` they are drawn over everything. Returns its id;
+    /// ids count up from 0, apart from all other ids, and are not reused.
+    /// `RangeError` (and nothing is changed) for a length that does not fit, a
+    /// value that is not finite or out of range, more than 2**16 billboards
+    /// and a texture that does not exist or was removed; `TypeError` for
+    /// fields of the wrong type or missing.
+    pub fn create_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "BillboardsDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let (description, texture) =
+            billboards_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_billboards(description, texture)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_billboards`: replaces the description of a set, with
+    /// any number of billboards, checked as by `create_billboards`.
+    /// `RangeError` for an id that is not a set of billboards (any more) too.
+    pub fn update_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "BillboardsDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let (description, texture) =
+            billboards_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_billboards(id, description, texture)?))
+    }
+
+    /// `Renderer::remove_billboards`. `RangeError` for an id that is not a set
+    /// of billboards (any more).
+    pub fn remove_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_billboards(id)?))
     }
 
     /// `Renderer::set_frame_transform`: sets the world pose of the frame

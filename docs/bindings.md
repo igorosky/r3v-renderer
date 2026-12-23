@@ -25,7 +25,7 @@ snake_case names.
 | `mesh::Mesh` | `R3vMesh`, `r3v_mesh_*` | `Mesh` |
 
 Not available outside Rust: the frustum culling switch of the renderer.
-Textures are in Rust and JavaScript, not in C, C++ and Python.
+Textures and billboards are in Rust and JavaScript, not in C, C++ and Python.
 
 Loading files:
 
@@ -109,7 +109,7 @@ Differences from the other languages:
 - Opacity (see the [guide](guide.md#transparency)) is JavaScript and Rust only so
   far: `set_asset_opacity(instance_id, opacity)`,
   `set_geometry_layer_opacity(layer, opacity)` and `opacity` in the descriptions
-  of line strips and markers, where it is 1 when left out. A value outside 0..1
+  of line strips, markers and billboards, where it is 1 when left out. A value outside 0..1
   or NaN is a `RangeError` (nothing is changed), a non number a `TypeError`.
 - Removing and updating assets (see the
   [guide](guide.md#removing-and-updating)) is JavaScript and Rust only so far:
@@ -152,6 +152,17 @@ Differences from the other languages:
   shape, a length that does not fit, a value that is not finite or out of
   range, more than 2^20 markers and an unknown or removed id are a `RangeError`
   (nothing is changed), a field of the wrong type a `TypeError`.
+- Billboards (see the [guide](guide.md#billboards)) are JavaScript and Rust
+  only so far: `create_billboards(description)` returns an id,
+  `update_billboards(id, description)` and `remove_billboards(id)`. The
+  description is `{ texture, positions, sizes, size_in_pixels, uv_rects,
+  colors, opacity, depth_test }`, where `texture`, `uv_rects` and `opacity` may
+  be left out. `positions`, `sizes`, `uv_rects` and `colors` are flat
+  `Float32Array`s (`3 * n`, `2 * n` or 2, `4 * n` or 4, `3 * n` or 3 numbers)
+  or arrays of arrays. A length that does not fit, a value that is not finite or
+  out of range, more than 2^16 billboards, an unknown or removed texture and an
+  unknown or removed id are a `RangeError` (nothing is changed), a field of the
+  wrong type a `TypeError`.
 - Inputs are read by property name, so plain objects work
   (`{ x, y, z, i }` for a block). Vectors are arrays of numbers.
 - Data that only comes out (triangle chunks, URDF descriptions, robot

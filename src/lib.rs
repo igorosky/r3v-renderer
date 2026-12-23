@@ -90,6 +90,7 @@
 
 #![warn(missing_docs)]
 
+pub mod billboards;
 pub mod camera;
 pub mod geometry;
 pub mod grid;
@@ -221,6 +222,11 @@ pub trait Renderer {
     /// Many markers of one shape to draw
     type MarkersDescription;
 
+    /// Identifies a set of billboards
+    type BillboardsId;
+    /// Textured rectangles facing the camera to draw
+    type BillboardsDescription;
+
     /// Where the scene is seen from, see [`Camera::get_state`]
     type CameraState;
 
@@ -291,8 +297,8 @@ pub trait Renderer {
     /// Replaces the pixels of a texture, `rgba` as large as it was uploaded
     /// with. Panics for a texture that was removed or never made.
     fn update_texture(&mut self, texture: Self::TextureId, rgba: &[u8]);
-    /// Removes a texture. The instances that have it are left without one, so
-    /// white times their color. Panics for a texture that was removed or never
+    /// Removes a texture. The instances and billboards that have it are left
+    /// without one, so white times their color. Panics for a texture that was removed or never
     /// made.
     fn remove_texture(&mut self, texture: Self::TextureId);
     /// Puts a texture on an instance, `None` takes it off. The color of the
@@ -331,6 +337,24 @@ pub trait Renderer {
     /// Removes a set of markers. Panics for an id that was removed or never
     /// made.
     fn remove_markers(&mut self, id: Self::MarkersId);
+    /// Adds a set of billboards: textured rectangles facing the camera, set in
+    /// one call. They are blended by the alpha of their texture. Ids count up
+    /// from 0, apart from all other ids, and are never reused. Panics for a
+    /// description that `BillboardsDescription::validate` refuses and for one
+    /// with a texture that was removed or never made.
+    fn create_billboards(&mut self, description: Self::BillboardsDescription)
+    -> Self::BillboardsId;
+    /// Replaces the description of a set made by `create_billboards`, with any
+    /// number of billboards. Panics for an id that was removed or never made,
+    /// and as `create_billboards` does.
+    fn update_billboards(
+        &mut self,
+        id: Self::BillboardsId,
+        description: Self::BillboardsDescription,
+    );
+    /// Removes a set of billboards. Panics for an id that was removed or never
+    /// made.
+    fn remove_billboards(&mut self, id: Self::BillboardsId);
     /// Sets the pose in the world of a named frame, such as a robot link,
     /// for the grids placed relative to it.
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform);

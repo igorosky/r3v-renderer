@@ -1314,6 +1314,9 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.create_markers(rowOfSpheres()),
         () => renderer.update_markers(0, rowOfSpheres()),
         () => renderer.remove_markers(0),
+        () => renderer.create_billboards(billboard()),
+        () => renderer.update_billboards(0, billboard()),
+        () => renderer.remove_billboards(0),
         () => renderer.set_frame_transform("base_link", IDENTITY),
     ].map((call) => throws(call, Error, "still running"));
     await pending;
@@ -2068,6 +2071,158 @@ async function renderer_marker_arguments_are_checked() {
     await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
 }
 
+/** A red square of 2 m around the origin, seen from the front by `new rr.OrbitCamera()`. */
+function billboard(fields = {}) {
+    return {
+        positions: new Float32Array([0, 0, 0]),
+        sizes: new Float32Array([2, 2]),
+        size_in_pixels: false,
+        colors: new Float32Array([1, 0, 0]),
+        depth_test: true,
+        ...fields,
+    };
+}
+
+async function renderer_draws_billboards() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([0, 0, 0], 5, 0, 0);
+    const at = async (x, y) => rgbAt(await renderNow(renderer, camera, w, h), x, y);
+
+    const id = renderer.create_billboards(billboard());
+    check(id === 0);
+    check(same(await at(32, 32), [255, 0, 0]));
+    check(same(await at(4, 32), [0, 0, 0]));
+
+    // A region of a texture, tinted by the color
+    const texture = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    const textured = (uv_rects) => billboard({ texture, colors: [[1, 1, 1]], uv_rects });
+    renderer.update_billboards(id, textured([[0.5, 0, 1, 1]]));
+    check(same(await at(24, 32), [0, 255, 0]) && same(await at(40, 32), [0, 255, 0]));
+    renderer.update_billboards(id, textured(new Float32Array([0, 0, 0.5, 1])));
+    check(same(await at(24, 32), [255, 0, 0]) && same(await at(40, 32), [255, 0, 0]));
+    // Without rects the whole texture, with null too
+    for (const uv_rects of [undefined, null, []]) {
+        renderer.update_billboards(id, textured(uv_rects));
+        const [left, right] = [await at(24, 32), await at(40, 32)];
+        check(left[0] > left[1] && right[1] > right[0], `${left} and ${right}`);
+    }
+    // White again without its texture
+    renderer.remove_texture(texture);
+    check(same(await at(32, 32), [255, 255, 255]));
+
+    // Sizes in pixels, opacity, and arrays of numbers
+    renderer.update_billboards(id, billboard({
+        positions: [[0, 0, 0]], sizes: [[8, 8]], size_in_pixels: true, colors: [[0, 1, 0]], opacity: 0.5,
+    }));
+    const half = await at(32, 32);
+    check(half[0] === 0 && Math.abs(half[1] - 188) <= 2, `${half}`);
+    check(same(await at(40, 32), [0, 0, 0]));
+
+    // Without a depth test it is over what is in front
+    renderer.create_markers(rowOfSpheres({ positions: new Float32Array([0, 0, 1]), colors: new Float32Array([0, 0, 1]) }));
+    renderer.update_billboards(id, billboard());
+    check((await at(32, 32))[0] === 0);
+    renderer.update_billboards(id, billboard({ depth_test: false }));
+    check(same(await at(32, 32), [255, 0, 0]));
+
+    renderer.remove_billboards(id);
+    check((await at(32, 32))[0] === 0);
+    check(renderer.create_billboards(billboard()) === 1);
+}
+
+async function billboard_arguments_are_checked() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([0, 0, 0], 5, 0, 0);
+    const id = renderer.create_billboards(billboard());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const bad = async (fields, cls, message) => {
+        await throws(() => renderer.create_billboards(billboard(fields)), cls, message);
+        await throws(() => renderer.update_billboards(id, billboard(fields)), cls, message);
+    };
+    const floats = (values) => new Float32Array(values);
+    const three = { positions: new Float32Array(9) };
+
+    await bad({ positions: floats([0, 0]) }, RangeError, "description.positions holds 2 numbers, 3 per entry");
+    await bad({ sizes: floats([1]) }, RangeError, "description.sizes holds 1 numbers, 2 per entry");
+    await bad({ uv_rects: floats([0, 0, 1]) }, RangeError, "description.uv_rects holds 3 numbers, 4 per entry");
+    await bad({ colors: floats([1, 0]) }, RangeError, "description.colors holds 2 numbers, 3 per entry");
+    for (const sizes of [[], [1, 1, 1, 1]]) {
+        await bad({ ...three, sizes: floats(sizes) }, RangeError, "one size or one per billboard (3)");
+    }
+    for (const colors of [[], [1, 0, 0, 0, 1, 0]]) {
+        await bad({ ...three, colors: floats(colors) }, RangeError, "one color or one per billboard (3)");
+    }
+    await bad({ ...three, uv_rects: new Float32Array(8) }, RangeError, "one or one per billboard (3)");
+    for (const value of [NaN, Infinity, -Infinity, 1e300]) {
+        await bad({ positions: [[0, value, 0]] }, RangeError, "billboard position 0");
+        await bad({ sizes: [[1, value]] }, RangeError, "billboard size 0");
+        await bad({ uv_rects: [[0, 0, value, 1]] }, RangeError, "billboard uv rect 0");
+        await bad({ colors: [[value, 0, 0]] }, RangeError, "billboard color 0");
+        await bad({ opacity: value }, RangeError, "opacity");
+    }
+    await bad({ sizes: floats([-1, 1]) }, RangeError, "billboard size 0");
+    await bad({ colors: floats([0, 1.5, 0]) }, RangeError, "between 0 and 1");
+    for (const opacity of [-0.1, 1.1]) {
+        await bad({ opacity }, RangeError, "opacity must be between 0 and 1");
+    }
+    const tooMany = 2 ** 16 + 1;
+    await bad({ positions: new Float32Array(3 * tooMany) }, RangeError, "at most 65536");
+    await bad({ positions: new Array(tooMany) }, RangeError, "at most 65536");
+    await bad({ sizes: new Float32Array(2 * tooMany) }, RangeError, "at most 65536");
+    await bad({ uv_rects: new Float32Array(4 * tooMany) }, RangeError, "at most 65536");
+    await bad({ colors: new Float32Array(3 * tooMany) }, RangeError, "at most 65536");
+
+    // Textures there are none of: never made, the white one, removed
+    const gone = renderer.upload_texture(1, 1, new Uint8Array(4));
+    renderer.remove_texture(gone);
+    for (const texture of [0, gone, gone + 1, 2 ** 40]) {
+        await bad({ texture }, RangeError, `texture ${texture} `);
+    }
+    for (const texture of [-1, 0.5, NaN]) {
+        await bad({ texture }, RangeError, "description.texture");
+    }
+    await bad({ texture: "1" }, TypeError, "description.texture");
+
+    for (const field of ["positions", "sizes", "colors"]) {
+        for (const value of [undefined, null, 1, "1"]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await bad({ uv_rects: 1 }, TypeError, "description.uv_rects");
+    for (const field of ["size_in_pixels", "depth_test"]) {
+        for (const value of [undefined, null, 0]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await throws(() => renderer.create_billboards(null), TypeError, "description");
+    await throws(() => renderer.create_billboards(), TypeError, "description");
+
+    for (const unknown of [id + 1, id + 100]) {
+        await throws(() => renderer.update_billboards(unknown, billboard()), RangeError, `billboards ${unknown}`);
+        await throws(() => renderer.remove_billboards(unknown), RangeError, `billboards ${unknown}`);
+    }
+    for (const value of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_billboards(value, billboard()), RangeError, "id");
+        await throws(() => renderer.remove_billboards(value), RangeError, "id");
+    }
+    for (const value of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_billboards(value, billboard()), TypeError, "id");
+        await throws(() => renderer.remove_billboards(value), TypeError, "id");
+    }
+    // Nothing was changed, and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // As many as fit
+    renderer.update_billboards(id, billboard({ positions: new Float32Array(3 * (tooMany - 1)), sizes: [[0, 0]] }));
+    renderer.remove_billboards(id);
+    await throws(() => renderer.remove_billboards(id), RangeError, "billboards 0");
+    await throws(() => renderer.update_billboards(id, billboard()), RangeError, "billboards 0");
+    check(renderer.create_billboards(billboard()) === 1);
+    await throws(() => renderer.update_billboards(id, billboard()), RangeError, "billboards 0");
+}
+
 async function renderer_destroys_replaced_marker_buffers() {
     const renderer = await makeRenderer(4, 4);
     const many = (count) => rowOfSpheres({ positions: new Float32Array(3 * count), colors: new Float32Array([1, 1, 1]) });
@@ -2500,6 +2655,8 @@ const TEST_CASES = [
     renderer_draws_textured_assets,
     renderer_texture_checks_arguments,
     mesh_uvs_are_checked,
+    renderer_draws_billboards,
+    billboard_arguments_are_checked,
 ];
 
 process.exit(await main(TEST_CASES));

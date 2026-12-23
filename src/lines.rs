@@ -335,6 +335,12 @@ impl LineBatch {
         );
     }
 
+    /// The buffer with the frame size in pixels, for other pipelines that
+    /// size things in pixels.
+    pub(crate) fn viewport_buffer(&self) -> &wgpu::Buffer {
+        &self.viewport_buffer
+    }
+
     /// A buffer with the `style` of a strip, and the bind group with it.
     fn bind_style(
         &self,

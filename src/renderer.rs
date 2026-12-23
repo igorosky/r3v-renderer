@@ -6,7 +6,9 @@ use std::{collections::BTreeMap, ops::Range};
 
 use crate::wgpu_utils::*;
 use crate::{
-    Renderer, camera, geometry, grid, lines, markers, mesh,
+    Renderer,
+    billboards::{self, BillboardBatch},
+    camera, geometry, grid, lines, markers, mesh,
     range_allocator::RangeAllocator,
     textures::{self, Textures},
     transparency::{
@@ -32,7 +34,8 @@ pub const MAX_GEOMETRY_LAYERS: u32 = 64;
 const _: () = assert!(MAX_GEOMETRY_LAYERS == u64::BITS);
 
 /// Most transparent things (asset instances, markers, voxel chunks and line
-/// strips of an opacity below 1) that are sorted by distance for a frame.
+/// strips of an opacity below 1, and billboards) that are sorted by distance
+/// for a frame.
 /// Above this, the farthest are drawn unsorted, behind the others. More
 /// transparent markers than this are not sorted one by one but set by set.
 pub const MAX_TRANSPARENT_INSTANCES: usize = 65536;
@@ -146,6 +149,15 @@ fn assert_valid_line(description: &lines::LineDescription) {
 fn assert_valid_markers(description: &markers::MarkersDescription) {
     if let Err(message) = description.validate() {
         panic!("{message}");
+    }
+}
+
+fn assert_valid_billboards(description: &billboards::BillboardsDescription, textures: &Textures) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
+    if let Some(texture) = description.texture {
+        assert!(textures.contains(texture), "unknown texture {texture}");
     }
 }
 
@@ -823,6 +835,7 @@ pub struct WgpuAccelerated {
     grids: grid::Grids,
     lines: lines::LineBatch,
     markers: markers::MarkerBatch,
+    billboards: BillboardBatch,
     /// What the frame draws blended, set by `prepare_frame`
     transparent: TransparentPass,
     frame_index: usize,
@@ -883,6 +896,12 @@ impl WgpuAccelerated {
     /// since.
     pub fn has_markers(&self, markers_id: u64) -> bool {
         self.markers.contains(markers_id)
+    }
+
+    /// Whether `billboards_id` was returned by `create_billboards` and not
+    /// removed since.
+    pub fn has_billboards(&self, billboards_id: u64) -> bool {
+        self.billboards.contains(billboards_id)
     }
 
     /// Whether `texture_id` was returned by `upload_texture` and not removed
@@ -1192,6 +1211,13 @@ impl WgpuAccelerated {
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
         let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
         let markers = markers::MarkerBatch::new(&device, &camera_bind_group_layout, color_format);
+        let billboards = BillboardBatch::new(
+            &device,
+            &camera_bind_group_layout,
+            assets.texture_store.layout(),
+            lines.viewport_buffer(),
+            color_format,
+        );
         let transparent = TransparentPass::new(device.limits().max_buffer_size);
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1316,6 +1342,7 @@ impl WgpuAccelerated {
             grids,
             lines,
             markers,
+            billboards,
             transparent,
             frame_index: 0,
             frustum_culling: true,
@@ -1421,6 +1448,7 @@ impl WgpuAccelerated {
         for (id, center) in self.lines.transparent_strips() {
             self.transparent.add_line_strip(center, id);
         }
+        self.billboards.add_transparent(&mut self.transparent);
         self.transparent
             .finish(&self.state.device, &self.state.queue);
         self.state.queue.write_buffer(
@@ -1432,7 +1460,8 @@ impl WgpuAccelerated {
 
     /// Records drawing the scene into `color_view` and `depth_view`, both
     /// cleared first: everything opaque, then what is transparent from the
-    /// farthest to the nearest, then the line strips that are over everything.
+    /// farthest to the nearest, then the line strips that are over everything
+    /// and last the billboards that are.
     /// Without anything transparent those are drawn with the opaque strips, in
     /// the order they were created.
     fn encode_scene(
@@ -1511,6 +1540,26 @@ impl WgpuAccelerated {
             self.encode_transparent(&mut render_pass);
             self.lines.draw_overlays(&mut render_pass, camera);
         }
+        self.encode_overlay_billboards(&mut render_pass);
+    }
+
+    /// Records the draw calls of the billboards without a depth test.
+    fn encode_overlay_billboards(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        let draws = self.transparent.overlay_draws();
+        let Some(buffer) = self.transparent.billboard_buffer() else {
+            return;
+        };
+        if draws.is_empty() {
+            return;
+        }
+        let camera = &self.state.camera_bind_group;
+        self.billboards.begin(render_pass, camera, buffer, false);
+        for draw in draws {
+            if let TransparentDraw::Billboards { texture, instances } = draw {
+                let texture = self.assets.texture_store.bind_group(*texture);
+                BillboardBatch::draw(render_pass, texture, instances.clone());
+            }
+        }
     }
 
     /// Records the draw calls of the transparent pass.
@@ -1582,6 +1631,16 @@ impl WgpuAccelerated {
                 }
                 TransparentDraw::LineStrip(id) => {
                     self.lines.draw_strip(render_pass, camera, *id);
+                }
+                TransparentDraw::Billboards { texture, instances } => {
+                    let Some(buffer) = self.transparent.billboard_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        self.billboards.begin(render_pass, camera, buffer, true);
+                    }
+                    let texture = self.assets.texture_store.bind_group(*texture);
+                    BillboardBatch::draw(render_pass, texture, instances.clone());
                 }
             }
         }
@@ -1788,6 +1847,9 @@ impl Renderer for WgpuAccelerated {
 
     type MarkersId = u64;
     type MarkersDescription = markers::MarkersDescription;
+
+    type BillboardsId = u64;
+    type BillboardsDescription = billboards::BillboardsDescription;
 
     type CameraState = camera::CameraState;
 
@@ -2003,6 +2065,7 @@ impl Renderer for WgpuAccelerated {
     /// When there is no such texture.
     fn remove_texture(&mut self, texture: Self::TextureId) {
         self.assets.remove_texture(&self.state.queue, texture);
+        self.billboards.forget_texture(texture);
     }
 
     /// # Panics
@@ -2080,6 +2143,38 @@ impl Renderer for WgpuAccelerated {
 
     fn remove_markers(&mut self, id: Self::MarkersId) {
         self.markers.remove(&self.state.queue, id);
+    }
+
+    /// # Panics
+    ///
+    /// For a description that `BillboardsDescription::validate` refuses, and
+    /// when its texture does not exist.
+    fn create_billboards(
+        &mut self,
+        description: Self::BillboardsDescription,
+    ) -> Self::BillboardsId {
+        assert_valid_billboards(&description, &self.assets.texture_store);
+        self.billboards.create(&description)
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such set, and as `create_billboards` does.
+    fn update_billboards(
+        &mut self,
+        id: Self::BillboardsId,
+        description: Self::BillboardsDescription,
+    ) {
+        assert!(self.billboards.contains(id), "billboards {id} do not exist");
+        assert_valid_billboards(&description, &self.assets.texture_store);
+        self.billboards.update(id, &description);
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such set.
+    fn remove_billboards(&mut self, id: Self::BillboardsId) {
+        self.billboards.remove(id);
     }
 
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform) {
@@ -3326,6 +3421,128 @@ mod tests {
             drift.abs() < UPDATE_BYTES,
             "{CYCLES} creations and removals of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
         );
+    }
+
+    /// Billboards are uploaded by the frames alone: changing them without one
+    /// stages nothing, and frames of changing sets do not grow the GPU memory.
+    #[test]
+    fn billboard_updates_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, billboards::BillboardsDescription, camera::OrbitCamera,
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const BILLBOARDS: usize = 20_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 30;
+        // A billboard is 14 numbers
+        const UPDATE_BYTES: isize = (BILLBOARDS * std::mem::size_of::<[f32; 14]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let billboards = |version: usize| BillboardsDescription {
+            texture: None,
+            positions: (0..BILLBOARDS)
+                .map(|k| [k as f32 * 1.0e-4, version as f32 * 1.0e-3, 0.0])
+                .collect(),
+            sizes: vec![[1.0, 1.0]],
+            size_in_pixels: true,
+            uv_rects: vec![],
+            colors: vec![[0.25, 0.5, 0.75]],
+            opacity: 1.0,
+            depth_test: !version.is_multiple_of(2),
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_billboards(billboards(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_billboards(id, billboards(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // With frames, the first of which make the buffers
+        let camera = OrbitCamera::default().get_state(1.0);
+        let mut output = vec![0; 16 * 16 * 4];
+        let mut id = id;
+        let mut cycle = |renderer: &mut WgpuAccelerated, version| {
+            renderer.remove_billboards(id);
+            id = renderer.create_billboards(billboards(version));
+            renderer.render(&camera, &mut output);
+        };
+        for version in 0..3 {
+            cycle(&mut renderer, version);
+        }
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            cycle(&mut renderer, version);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} frames of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "billboards 0 do not exist")]
+    fn removed_billboards_can_not_be_updated() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let id = renderer.create_billboards(no_billboards(None));
+        renderer.remove_billboards(id);
+        renderer.update_billboards(id, no_billboards(None));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown texture 1")]
+    fn billboards_need_a_texture_that_exists() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let texture = renderer.upload_texture(1, 1, &[255; 4]);
+        renderer.remove_texture(texture);
+        renderer.create_billboards(no_billboards(Some(texture)));
+    }
+
+    fn no_billboards(texture: Option<usize>) -> crate::billboards::BillboardsDescription {
+        crate::billboards::BillboardsDescription {
+            texture,
+            positions: vec![],
+            sizes: vec![],
+            size_in_pixels: false,
+            uv_rects: vec![],
+            colors: vec![],
+            opacity: 1.0,
+            depth_test: true,
+        }
     }
 
     #[test]

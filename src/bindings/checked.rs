@@ -16,8 +16,8 @@ use crate::{
 
 #[cfg(feature = "js")]
 use crate::{
-    lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS, textures,
-    transparency::check_opacity,
+    billboards::BillboardsDescription, lines::LineDescription, markers::MarkersDescription,
+    renderer::MAX_GEOMETRY_LAYERS, textures, transparency::check_opacity,
 };
 
 /// Bytes per pixel of a rendered frame.
@@ -689,6 +689,62 @@ impl CheckedRenderer {
     pub(crate) fn remove_markers(&mut self, markers_id: u64) -> Result<()> {
         self.check_markers_id(markers_id)?;
         self.renderer.remove_markers(markers_id);
+        Ok(())
+    }
+
+    /// `description` with the texture `texture_id`, which has to exist, once it
+    /// is found valid.
+    #[cfg(feature = "js")]
+    fn check_billboards(
+        &self,
+        mut description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<BillboardsDescription> {
+        description.texture = texture_id
+            .map(|id| self.check_texture_id(id).map(|(texture, _)| texture))
+            .transpose()?;
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(description)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_billboards(
+        &mut self,
+        description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<u64> {
+        let description = self.check_billboards(description, texture_id)?;
+        Ok(self.renderer.create_billboards(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_billboards_id(&self, billboards_id: u64) -> Result<()> {
+        if self.renderer.has_billboards(billboards_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "billboards {billboards_id} do not exist or were removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_billboards(
+        &mut self,
+        billboards_id: u64,
+        description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<()> {
+        self.check_billboards_id(billboards_id)?;
+        let description = self.check_billboards(description, texture_id)?;
+        self.renderer.update_billboards(billboards_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_billboards(&mut self, billboards_id: u64) -> Result<()> {
+        self.check_billboards_id(billboards_id)?;
+        self.renderer.remove_billboards(billboards_id);
         Ok(())
     }
 

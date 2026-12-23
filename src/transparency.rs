@@ -1,6 +1,7 @@
 //! What is drawn blended, after everything opaque: voxel chunks, asset
-//! instances, markers and line strips of an opacity below 1, the farthest from
-//! the camera first.
+//! instances, markers and line strips of an opacity below 1 and billboards, the
+//! farthest from the camera first. Billboards without a depth test are a list
+//! of their own, drawn over everything.
 //!
 //! Every frame the renderer adds what is transparent to a [`TransparentPass`],
 //! which sorts it and uploads the instances in that order. Neighbors that are
@@ -9,6 +10,7 @@
 use std::{cmp::Ordering, ops::Range};
 
 use crate::{
+    billboards::BillboardInstance,
     geometry::RealTwist,
     markers::{MarkerInstance, MarkerShape},
     renderer::MAX_TRANSPARENT_INSTANCES,
@@ -100,6 +102,10 @@ enum Object {
     },
     MarkerSet(u64),
     LineStrip(u64),
+    Billboard {
+        texture: usize,
+        instance: u32,
+    },
 }
 
 struct Item {
@@ -131,6 +137,11 @@ pub(crate) enum TransparentDraw {
     /// A set of markers as a whole, from its own buffer
     MarkerSet(u64),
     LineStrip(u64),
+    /// Billboards with a texture, of any sets
+    Billboards {
+        texture: usize,
+        instances: Range<u32>,
+    },
 }
 
 /// Instances and the buffer they are uploaded to in the order they are drawn.
@@ -207,7 +218,11 @@ pub(crate) struct TransparentPass {
     items: Vec<Item>,
     assets: SortedInstances<AssetInstance>,
     markers: SortedInstances<MarkerInstance>,
+    billboards: SortedInstances<BillboardInstance>,
     draws: Vec<TransparentDraw>,
+    /// The billboards without a depth test
+    overlays: Vec<Item>,
+    overlay_draws: Vec<TransparentDraw>,
     /// Of the device, which the instance buffers stay below
     max_buffer_size: u64,
 }
@@ -220,7 +235,10 @@ impl TransparentPass {
             items: Vec::new(),
             assets: SortedInstances::new("Transparent Asset Buffer"),
             markers: SortedInstances::new("Transparent Marker Buffer"),
+            billboards: SortedInstances::new("Billboard Buffer"),
             draws: Vec::new(),
+            overlays: Vec::new(),
+            overlay_draws: Vec::new(),
         }
     }
 
@@ -230,17 +248,25 @@ impl TransparentPass {
         self.items.clear();
         self.assets.clear();
         self.markers.clear();
+        self.billboards.clear();
         self.draws.clear();
+        self.overlays.clear();
+        self.overlay_draws.clear();
     }
 
     /// Adds `object`, which is sorted by the distance of `origin`.
     fn add(&mut self, origin: [f32; 3], object: Object) {
+        let item = self.item(origin, object);
+        self.items.push(item);
+    }
+
+    fn item(&self, origin: [f32; 3], object: Object) -> Item {
         let distance = origin
             .iter()
             .zip(&self.camera)
             .map(|(a, b)| (a - b) * (a - b))
             .sum();
-        self.items.push(Item { distance, object });
+        Item { distance, object }
     }
 
     /// Adds the vertices of a voxel chunk of `layer`.
@@ -283,89 +309,141 @@ impl TransparentPass {
         self.add(center, Object::LineStrip(id));
     }
 
+    /// Adds a billboard with a texture.
+    pub(crate) fn add_billboard(
+        &mut self,
+        texture: usize,
+        depth_test: bool,
+        billboard: BillboardInstance,
+    ) {
+        let instance = self.billboards.add(billboard);
+        let object = Object::Billboard { texture, instance };
+        let item = self.item(billboard.position, object);
+        if depth_test {
+            self.items.push(item);
+        } else {
+            self.overlays.push(item);
+        }
+    }
+
     /// Sorts what was added, and uploads the instances. The farthest ones a
     /// buffer can not hold are not drawn.
     pub(crate) fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.sort();
         let assets = self.assets.upload(device, queue, self.max_buffer_size);
         let markers = self.markers.upload(device, queue, self.max_buffer_size);
-        self.leave_out(assets, markers);
+        let billboards = self.billboards.upload(device, queue, self.max_buffer_size);
+        self.leave_out(assets, markers, billboards);
     }
 
-    /// Takes the first `assets` asset instances and `markers` markers, which
-    /// were not uploaded, out of the draw calls.
-    fn leave_out(&mut self, assets: u32, markers: u32) {
-        if assets == 0 && markers == 0 {
+    /// Takes the first `assets` asset instances, `markers` markers and
+    /// `billboards` billboards, which were not uploaded, out of the draw calls.
+    fn leave_out(&mut self, assets: u32, markers: u32, billboards: u32) {
+        if assets == 0 && markers == 0 && billboards == 0 {
             return;
         }
-        self.draws.retain_mut(|draw| {
-            let (instances, left_out) = match draw {
-                TransparentDraw::Assets { instances, .. } => (instances, assets),
-                TransparentDraw::Markers { instances, .. } => (instances, markers),
-                _ => return true,
-            };
-            *instances =
-                instances.start.saturating_sub(left_out)..instances.end.saturating_sub(left_out);
-            instances.start < instances.end
-        });
+        for draws in [&mut self.draws, &mut self.overlay_draws] {
+            draws.retain_mut(|draw| {
+                let (instances, left_out) = match draw {
+                    TransparentDraw::Assets { instances, .. } => (instances, assets),
+                    TransparentDraw::Markers { instances, .. } => (instances, markers),
+                    TransparentDraw::Billboards { instances, .. } => (instances, billboards),
+                    _ => return true,
+                };
+                *instances = instances.start.saturating_sub(left_out)
+                    ..instances.end.saturating_sub(left_out);
+                instances.start < instances.end
+            });
+        }
     }
 
     fn sort(&mut self) {
-        sort_farthest_first(&mut self.items, MAX_TRANSPARENT_INSTANCES, |item| {
-            item.distance
-        });
-        for item in self.items.drain(..) {
-            let draw = match item.object {
-                Object::Chunk { layer, vertices } => TransparentDraw::Chunk { layer, vertices },
-                Object::Asset {
-                    vertices,
-                    texture,
-                    instance,
-                } => {
-                    let at = self.assets.append(instance);
-                    if let Some(TransparentDraw::Assets {
-                        vertices: last_vertices,
-                        texture: last_texture,
-                        instances,
-                    }) = self.draws.last_mut()
-                        && *last_vertices == vertices
-                        && *last_texture == texture
-                    {
-                        instances.end = at + 1;
-                        continue;
-                    }
-                    TransparentDraw::Assets {
+        // The overlays last: they are drawn last, and so are the last to be
+        // left out of a buffer that is full
+        for (items, draws) in [
+            (&mut self.items, &mut self.draws),
+            (&mut self.overlays, &mut self.overlay_draws),
+        ] {
+            sort_farthest_first(items, MAX_TRANSPARENT_INSTANCES, |item| item.distance);
+            for item in items.drain(..) {
+                let draw = match item.object {
+                    Object::Chunk { layer, vertices } => TransparentDraw::Chunk { layer, vertices },
+                    Object::Asset {
                         vertices,
                         texture,
-                        instances: at..at + 1,
+                        instance,
+                    } => {
+                        let at = self.assets.append(instance);
+                        if let Some(TransparentDraw::Assets {
+                            vertices: last_vertices,
+                            texture: last_texture,
+                            instances,
+                        }) = draws.last_mut()
+                            && *last_vertices == vertices
+                            && *last_texture == texture
+                        {
+                            instances.end = at + 1;
+                            continue;
+                        }
+                        TransparentDraw::Assets {
+                            vertices,
+                            texture,
+                            instances: at..at + 1,
+                        }
                     }
-                }
-                Object::Marker { shape, instance } => {
-                    let at = self.markers.append(instance);
-                    if let Some(TransparentDraw::Markers {
-                        shape: last_shape,
-                        instances,
-                    }) = self.draws.last_mut()
-                        && *last_shape == shape
-                    {
-                        instances.end = at + 1;
-                        continue;
+                    Object::Marker { shape, instance } => {
+                        let at = self.markers.append(instance);
+                        if let Some(TransparentDraw::Markers {
+                            shape: last_shape,
+                            instances,
+                        }) = draws.last_mut()
+                            && *last_shape == shape
+                        {
+                            instances.end = at + 1;
+                            continue;
+                        }
+                        TransparentDraw::Markers {
+                            shape,
+                            instances: at..at + 1,
+                        }
                     }
-                    TransparentDraw::Markers {
-                        shape,
-                        instances: at..at + 1,
+                    Object::Billboard { texture, instance } => {
+                        let at = self.billboards.append(instance);
+                        if let Some(TransparentDraw::Billboards {
+                            texture: last_texture,
+                            instances,
+                        }) = draws.last_mut()
+                            && *last_texture == texture
+                        {
+                            instances.end = at + 1;
+                            continue;
+                        }
+                        TransparentDraw::Billboards {
+                            texture,
+                            instances: at..at + 1,
+                        }
                     }
-                }
-                Object::MarkerSet(id) => TransparentDraw::MarkerSet(id),
-                Object::LineStrip(id) => TransparentDraw::LineStrip(id),
-            };
-            self.draws.push(draw);
+                    Object::MarkerSet(id) => TransparentDraw::MarkerSet(id),
+                    Object::LineStrip(id) => TransparentDraw::LineStrip(id),
+                };
+                draws.push(draw);
+            }
         }
     }
 
     /// The draw calls of the frame, in order.
     pub(crate) fn draws(&self) -> &[TransparentDraw] {
         &self.draws
+    }
+
+    /// The draw calls of the billboards without a depth test, in order.
+    pub(crate) fn overlay_draws(&self) -> &[TransparentDraw] {
+        &self.overlay_draws
+    }
+
+    /// The instances of `TransparentDraw::Billboards`, once there were some.
+    pub(crate) fn billboard_buffer(&self) -> Option<&wgpu::Buffer> {
+        self.billboards.buffer.as_ref()
     }
 
     /// The instances of `TransparentDraw::Assets`, once there were some.
@@ -488,6 +566,65 @@ mod tests {
         pass.begin([0.0; 3]);
         pass.sort();
         assert!(pass.draws().is_empty());
+    }
+
+    /// Billboards next to each other in the order share a draw call when they
+    /// have one texture, those without a depth test are a list of their own.
+    /// Of too many for a buffer the farthest with a depth test go first.
+    #[test]
+    fn billboards_are_drawn_by_texture_and_overlays_apart() {
+        let gpu = TestGpu::new();
+        let billboard = |z: f32| {
+            let mut billboard: BillboardInstance = bytemuck::Zeroable::zeroed();
+            billboard.position = [0.0, 0.0, z];
+            billboard
+        };
+        let add = |pass: &mut TransparentPass| {
+            pass.begin([0.0; 3]);
+            pass.add_billboard(0, true, billboard(5.0));
+            pass.add_billboard(1, false, billboard(1.0));
+            pass.add_billboard(1, true, billboard(2.0));
+            pass.add_billboard(0, true, billboard(4.0));
+            pass.add_billboard(1, false, billboard(3.0));
+            pass.add_line_strip([0.0, 0.0, 3.0], 7);
+        };
+        let billboards = |texture, instances| TransparentDraw::Billboards { texture, instances };
+        let mut pass = TransparentPass::new(u64::MAX);
+        add(&mut pass);
+        pass.finish(&gpu.device, &gpu.queue);
+        assert_eq!(
+            pass.draws(),
+            [
+                billboards(0, 0..2),
+                TransparentDraw::LineStrip(7),
+                billboards(1, 2..3),
+            ]
+        );
+        assert_eq!(pass.overlay_draws(), [billboards(1, 3..5)]);
+        let order: Vec<f32> = pass
+            .billboards
+            .sorted
+            .iter()
+            .map(|b| b.position[2])
+            .collect();
+        assert_eq!(order, [5.0, 4.0, 2.0, 3.0, 1.0]);
+
+        // Room for 3 of the 5
+        let limit = 3 * std::mem::size_of::<BillboardInstance>() as u64;
+        let mut pass = TransparentPass::new(limit);
+        add(&mut pass);
+        pass.finish(&gpu.device, &gpu.queue);
+        assert_eq!(
+            pass.draws(),
+            [TransparentDraw::LineStrip(7), billboards(1, 0..1)]
+        );
+        assert_eq!(pass.overlay_draws(), [billboards(1, 1..3)]);
+        let buffer = pass.billboard_buffer().expect("a buffer");
+        assert!(buffer.size() <= limit, "{}", buffer.size());
+
+        pass.begin([0.0; 3]);
+        pass.finish(&gpu.device, &gpu.queue);
+        assert!(pass.draws().is_empty() && pass.overlay_draws().is_empty());
     }
 
     #[test]
