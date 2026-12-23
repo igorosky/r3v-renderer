@@ -358,11 +358,13 @@ renderer.remove_line_strip(path);
 | `points` | World coordinates, each finite, at most `MAX_LINE_POINTS` (2^20). Fewer than 2 points draw nothing, which is not an error |
 | `colors` | sRGB, components in 0..1. Exactly one color for the whole strip, or one per point; between two points the color is interpolated in linear space |
 | `width_px` | From 1 to `MAX_LINE_WIDTH_PX` (32) pixels, constant on the screen whatever the distance |
-| `depth_test` | True: voxels and meshes in front of the strip hide it, and strips hide each other by depth. False: drawn over everything drawn before, transparent things included |
+| `depth_test` | True: voxels and meshes in front of the strip hide it, and strips hide each other by depth. False: over everything, strips with a depth test and transparent things included; only billboards without a depth test are over it |
 | `opacity` | From 0 (draws nothing) to 1 (opaque), see [Transparency](#transparency) |
 
-- Opaque strips are drawn after the voxels, the meshes and the grids, in the order
-  they were created. Ids count up from 0 and are never reused.
+- Opaque strips with a depth test are drawn after the voxels, the meshes and the
+  grids, those without one after everything [transparent](#transparency), each
+  group in the order the strips were created. Ids count up from 0 and are never
+  reused.
 - `update_line_strip` takes a whole description and uploads all the points:
   call it when the path changed, not every frame. A frame uploads nothing
   for strips.
@@ -521,7 +523,8 @@ renderer.set_geometry_layer_opacity(1, 0.5);
 
 A frame is drawn in this order:
 
-1. Everything opaque: voxels, meshes, markers, grids, line strips.
+1. Everything opaque: voxels, meshes, markers, grids, line strips with a depth
+   test.
 2. Everything transparent and the billboards, sorted by distance from the
    camera, the farthest first. It is hidden by opaque things in front of it, but
    hides nothing itself.
@@ -529,11 +532,6 @@ A frame is drawn in this order:
    order they were created: they are over everything.
 4. The billboards with `depth_test: false`, the farthest first: they are over
    the strips too.
-
-Without anything in step 2, the opaque strips of step 3 are drawn
-among the other strips in step 1, all in the order they were created. The
-difference shows only where a strip with a depth test crosses one that was
-created before it and has none.
 
 What is sorted, all in one list, and by which distance:
 

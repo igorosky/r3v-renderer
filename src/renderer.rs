@@ -1462,8 +1462,6 @@ impl WgpuAccelerated {
     /// cleared first: everything opaque, then what is transparent from the
     /// farthest to the nearest, then the line strips that are over everything
     /// and last the billboards that are.
-    /// Without anything transparent those are drawn with the opaque strips, in
-    /// the order they were created.
     fn encode_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1534,12 +1532,9 @@ impl WgpuAccelerated {
         self.grids
             .draw(&mut render_pass, &self.state.camera_bind_group);
         let camera = &self.state.camera_bind_group;
-        let blended = !self.transparent.draws().is_empty() || self.lines.has_transparent_overlay();
-        self.lines.draw_opaque(&mut render_pass, camera, !blended);
-        if blended {
-            self.encode_transparent(&mut render_pass);
-            self.lines.draw_overlays(&mut render_pass, camera);
-        }
+        self.lines.draw_opaque(&mut render_pass, camera);
+        self.encode_transparent(&mut render_pass);
+        self.lines.draw_overlays(&mut render_pass, camera);
         self.encode_overlay_billboards(&mut render_pass);
     }
 

@@ -496,7 +496,7 @@ fn overlay_lines_blend_in_the_order_they_were_created() {
 }
 
 #[test]
-fn opaque_lines_keep_their_order_without_anything_transparent() {
+fn opaque_lines_without_depth_test_are_over_those_with_one() {
     let _gpu = gpu_lock();
     let mut renderer = renderer();
     let camera = front(5.0);
@@ -504,15 +504,12 @@ fn opaque_lines_keep_their_order_without_anything_transparent() {
         depth_test,
         ..horizontal(0.0, 20.0, vec![color], 5.0)
     };
+    // Created before the strip it has to cover
     renderer.create_line_strip(line(GREEN, false));
     renderer.create_line_strip(line(RED, true));
     let frame = render(&mut renderer, &camera);
-    assert_within(pixel(&frame, SIZE / 2, SIZE / 2), [255, 0, 0]);
-    // Something transparent that is not drawn does not count
-    pane(&mut renderer, 1.0, 0.0);
-    assert_eq!(render(&mut renderer, &camera), frame);
-    // With something transparent the overlay is drawn last
-    pane(&mut renderer, -1.0, 0.5);
-    let frame = render(&mut renderer, &camera);
     assert_within(pixel(&frame, SIZE / 2, SIZE / 2), [0, 255, 0]);
+    // Something transparent behind the strips changes nothing about that
+    pane(&mut renderer, -1.0, 0.5);
+    assert_eq!(render(&mut renderer, &camera), frame);
 }

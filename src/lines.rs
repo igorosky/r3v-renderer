@@ -37,9 +37,10 @@ pub struct LineDescription {
     /// the same at any distance from the camera.
     pub width_px: f32,
     /// True: the voxels and the meshes in front of the strip hide it (and
-    /// strips hide each other by depth). False: it is drawn over everything
-    /// drawn before it, in the order the strips were created. That includes
-    /// everything transparent.
+    /// strips hide each other by depth). False: it is over everything, the
+    /// strips with a depth test and everything transparent included, only
+    /// billboards without a depth test are over it. Such strips are drawn in
+    /// the order they were created.
     pub depth_test: bool,
     /// How much the strip covers what is behind it: 1 is opaque, 0 draws
     /// nothing. Below 1 it is blended. A pixel is left out only when the
@@ -479,25 +480,16 @@ impl LineBatch {
             .map(|(&id, strip)| (id, strip.center))
     }
 
-    /// Whether a strip without a depth test is transparent.
-    pub(crate) fn has_transparent_overlay(&self) -> bool {
-        self.strips
-            .values()
-            .any(|strip| !strip.depth_test && strip.is_transparent() && strip.points > 0)
-    }
-
-    /// Draws the opaque strips, those without a depth test only when
-    /// `overlays` says so.
+    /// Draws the opaque strips with a depth test.
     pub(crate) fn draw_opaque(
         &self,
         pass: &mut wgpu::RenderPass<'_>,
         camera_bind_group: &wgpu::BindGroup,
-        overlays: bool,
     ) {
         let strips = self
             .strips
             .values()
-            .filter(|strip| strip.opacity >= 1.0 && (strip.depth_test || overlays));
+            .filter(|strip| strip.opacity >= 1.0 && strip.depth_test);
         self.draw(pass, camera_bind_group, strips);
     }
 
