@@ -2,21 +2,24 @@
 
 use std::{cell::Cell, rc::Rc};
 
-use js_sys::{Array, Promise, Uint8Array, Uint8ClampedArray};
+use js_sys::{Array, Float32Array, Promise, Uint8Array, Uint8ClampedArray};
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::future_to_promise;
 
 use crate::{
+    billboards::{BillboardsDescription, MAX_BILLBOARDS},
     bindings::checked::CheckedRenderer,
     camera::CameraState,
     grid::GridDescription,
+    lines::{LineDescription, MAX_LINE_POINTS},
+    markers::{MAX_MARKERS, MarkerShape, MarkersDescription},
     renderer::{DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring},
 };
 
 use super::{
-    Result, U32_MAX, What, error, f32_property, flag_property, index, integer_property,
-    mesh::JsMesh, number, numbers, object, property, range_error, string,
-    tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
+    Result, U32_MAX, What, boolean_property, describe, error, f32_property, flag_property, index,
+    integer, integer_property, mesh::JsMesh, number, numbers, object, property, range_error,
+    string, tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
 };
 
 fn terrain_coloring(value: &JsValue, what: What) -> Result<TerrainColoring> {
@@ -70,6 +73,174 @@ fn grid_description(value: &JsValue, what: What) -> Result<GridDescription> {
             twist(&pose, &|| format!("{}.pose", what()))?
         },
     })
+}
+
+/// `RangeError` for a list of more than `max` entries.
+fn check_entries(entries: usize, max: usize, what: What) -> Result<()> {
+    if entries > max {
+        return Err(range_error(format!(
+            "{} has {entries} entries, at most {max} fit",
+            what()
+        )));
+    }
+    Ok(())
+}
+
+/// The `N` component vectors of `value`: a `Float32Array` of `N * n` numbers
+/// (the fast path, copied in one go) or an array of `n` arrays of `N` numbers.
+/// More than `max` vectors are refused before any is read.
+fn vectors<const N: usize>(value: &JsValue, max: usize, what: What) -> Result<Vec<[f32; N]>> {
+    if let Some(flat) = value.dyn_ref::<Float32Array>() {
+        let len = flat.length() as usize;
+        if !len.is_multiple_of(N) {
+            return Err(range_error(format!(
+                "{} holds {len} numbers, {N} per entry are needed",
+                what()
+            )));
+        }
+        check_entries(len / N, max, what)?;
+        let mut vectors = vec![[0.0; N]; len / N];
+        flat.copy_to(bytemuck::cast_slice_mut(&mut vectors));
+        return Ok(vectors);
+    }
+    let Some(entries) = value.dyn_ref::<Array>() else {
+        return Err(type_error(format!(
+            "{} must be a Float32Array or an array of {N} numbers each (got {})",
+            what(),
+            describe(value)
+        )));
+    };
+    check_entries(entries.length() as usize, max, what)?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, entry)| vector(&entry, &|| format!("{}[{k}]", what())))
+        .collect()
+}
+
+/// The `opacity` of a description, 1 when it is left out.
+fn opacity_property(value: &JsValue, what: What) -> Result<f32> {
+    if property(value, "opacity", what)?.is_undefined() {
+        Ok(1.0)
+    } else {
+        f32_property(value, "opacity", what)
+    }
+}
+
+/// A `LineDescription`: every field but `opacity` is required. Whether the
+/// values are valid is for `LineDescription::validate`.
+fn line_description(value: &JsValue, what: What) -> Result<LineDescription> {
+    let points = property(value, "points", what)?;
+    let colors = property(value, "colors", what)?;
+    Ok(LineDescription {
+        points: vectors(&points, MAX_LINE_POINTS, &|| format!("{}.points", what()))?,
+        // At most one color per point
+        colors: vectors(&colors, MAX_LINE_POINTS, &|| format!("{}.colors", what()))?,
+        width_px: f32_property(value, "width_px", what)?,
+        depth_test: boolean_property(value, "depth_test", what)?,
+        opacity: opacity_property(value, what)?,
+    })
+}
+
+/// The numbers of `value`: a `Float32Array` or an array of numbers. More than
+/// `max` are refused before any is read.
+fn scalars(value: &JsValue, max: usize, what: What) -> Result<Vec<f32>> {
+    if let Some(flat) = value.dyn_ref::<Float32Array>() {
+        check_entries(flat.length() as usize, max, what)?;
+        return Ok(flat.to_vec());
+    }
+    let Some(entries) = value.dyn_ref::<Array>() else {
+        return Err(type_error(format!(
+            "{} must be a Float32Array or an array of numbers (got {})",
+            what(),
+            describe(value)
+        )));
+    };
+    check_entries(entries.length() as usize, max, what)?;
+    entries
+        .iter()
+        .enumerate()
+        .map(|(k, entry)| Ok(number(&entry, &|| format!("{}[{k}]", what()))? as f32))
+        .collect()
+}
+
+fn marker_shape(value: &JsValue, what: What) -> Result<MarkerShape> {
+    Ok(match string(value, what)?.as_str() {
+        "sphere" => MarkerShape::Sphere,
+        "cube" => MarkerShape::Cube,
+        "cone" => MarkerShape::Cone,
+        "arrow" => MarkerShape::Arrow,
+        other => {
+            return Err(range_error(format!(
+                "{} must be \"sphere\", \"cube\", \"cone\" or \"arrow\", got {other:?}",
+                what()
+            )));
+        }
+    })
+}
+
+/// A `MarkersDescription`: every field but `orientations` and `opacity` is
+/// required. Whether the values are valid is for `MarkersDescription::validate`.
+fn markers_description(value: &JsValue, what: What) -> Result<MarkersDescription> {
+    let shape = property(value, "shape", what)?;
+    let positions = property(value, "positions", what)?;
+    let scales = property(value, "scales", what)?;
+    let colors = property(value, "colors", what)?;
+    let orientations = property(value, "orientations", what)?;
+    Ok(MarkersDescription {
+        shape: marker_shape(&shape, &|| format!("{}.shape", what()))?,
+        positions: vectors(&positions, MAX_MARKERS, &|| format!("{}.positions", what()))?,
+        // At most one value per marker
+        scales: scalars(&scales, MAX_MARKERS, &|| format!("{}.scales", what()))?,
+        colors: vectors(&colors, MAX_MARKERS, &|| format!("{}.colors", what()))?,
+        orientations: if orientations.is_undefined() || orientations.is_null() {
+            None
+        } else {
+            Some(vectors(&orientations, MAX_MARKERS, &|| {
+                format!("{}.orientations", what())
+            })?)
+        },
+        opacity: opacity_property(value, what)?,
+    })
+}
+
+/// A `BillboardsDescription` and the id of its texture, which the renderer
+/// has yet to look up: `texture`, `uv_rects` and `opacity` may be left out.
+/// Whether the values are valid is for `BillboardsDescription::validate`.
+fn billboards_description(
+    value: &JsValue,
+    what: What,
+) -> Result<(BillboardsDescription, Option<u64>)> {
+    let texture = property(value, "texture", what)?;
+    let positions = property(value, "positions", what)?;
+    let sizes = property(value, "sizes", what)?;
+    let uv_rects = property(value, "uv_rects", what)?;
+    let colors = property(value, "colors", what)?;
+    let texture = if texture.is_undefined() || texture.is_null() {
+        None
+    } else {
+        Some(index(&texture, &|| format!("{}.texture", what()))?)
+    };
+    let description = BillboardsDescription {
+        texture: None,
+        positions: vectors(&positions, MAX_BILLBOARDS, &|| {
+            format!("{}.positions", what())
+        })?,
+        // At most one value per billboard
+        sizes: vectors(&sizes, MAX_BILLBOARDS, &|| format!("{}.sizes", what()))?,
+        size_in_pixels: boolean_property(value, "size_in_pixels", what)?,
+        uv_rects: if uv_rects.is_undefined() || uv_rects.is_null() {
+            Vec::new()
+        } else {
+            vectors(&uv_rects, MAX_BILLBOARDS, &|| {
+                format!("{}.uv_rects", what())
+            })?
+        },
+        colors: vectors(&colors, MAX_BILLBOARDS, &|| format!("{}.colors", what()))?,
+        opacity: opacity_property(value, what)?,
+        depth_test: boolean_property(value, "depth_test", what)?,
+    };
+    Ok((description, texture))
 }
 
 /// `renderer::WgpuAcceleratedConfiguration`: the frame size in pixels, the
@@ -199,6 +370,23 @@ fn bytes_of(out: &JsValue, frame_len: usize) -> Result<Uint8Array> {
             )
         }
     })
+}
+
+/// A copy of `rgba`, a `Uint8Array` or a `Uint8ClampedArray` (the data of an
+/// `ImageData`). `check` takes its length before anything is copied.
+fn pixels(rgba: &JsValue, check: impl FnOnce(usize) -> Result<()>) -> Result<Vec<u8>> {
+    if let Some(bytes) = rgba.dyn_ref::<Uint8Array>() {
+        check(bytes.length() as usize)?;
+        Ok(bytes.to_vec())
+    } else if let Some(clamped) = rgba.dyn_ref::<Uint8ClampedArray>() {
+        check(clamped.length() as usize)?;
+        Ok(clamped.to_vec())
+    } else {
+        Err(type_error(format!(
+            "rgba must be a Uint8Array or a Uint8ClampedArray (got {})",
+            describe(rgba)
+        )))
+    }
 }
 
 impl Rendering {
@@ -379,12 +567,88 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::update_geometry`: replaces the triangles of every chunk in
-    /// `delta`, which can not be used afterwards.
+    /// `delta`, which can not be used afterwards. `RangeError`, with nothing
+    /// changed and the delta not taken, when the chunks would not fit into the
+    /// largest buffer of the GPU.
     pub fn update_geometry(&self, delta: &mut JsGeometryDelta) -> Result<()> {
         self.with(|renderer| {
-            renderer.update_geometry(delta.take()?);
+            renderer.check_geometry(0, delta.chunks()?)?;
+            renderer.update_geometry(delta.take()?)?;
             Ok(())
         })
+    }
+
+    /// `Renderer::update_geometry_layer`: like `update_geometry` for geometry
+    /// layer `layer`, which keeps chunks of its own. Layers are numbered 0 to
+    /// 63, `RangeError` beyond and, as `update_geometry`, when the chunks do
+    /// not fit (the delta is not taken then).
+    pub fn update_geometry_layer(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        delta: &mut JsGeometryDelta,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        let checked_layer = CheckedRenderer::check_layer(layer)?;
+        self.with(|renderer| {
+            renderer.check_geometry(checked_layer, delta.chunks()?)?;
+            renderer.update_geometry_layer(layer, delta.take()?)?;
+            Ok(())
+        })
+    }
+
+    /// `Renderer::clear_geometry_layer`: drops every chunk of layer `layer`.
+    /// Its visibility, color and opacity stay. `RangeError` unless it is 0 to
+    /// 63.
+    pub fn clear_geometry_layer(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        self.with(|renderer| Ok(renderer.clear_geometry_layer(layer)?))
+    }
+
+    /// `Renderer::set_geometry_layer_visible`: shows or hides layer `layer`
+    /// (shown by default). Its chunks are kept and updated while it is hidden.
+    /// `RangeError` unless it is 0 to 63.
+    pub fn set_geometry_layer_visible(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        visible: bool,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        self.with(|renderer| Ok(renderer.set_geometry_layer_visible(layer, visible)?))
+    }
+
+    /// `Renderer::set_geometry_layer_color`: draws layer `layer` in one flat
+    /// sRGB color, still lit, instead of by the colormap; `null` goes back to
+    /// the colormap. `RangeError` unless the layer is 0 to 63 and the color
+    /// components are between 0 and 1.
+    pub fn set_geometry_layer_color(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "[number, number, number] | null")] color: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        let color = if color.is_null() {
+            None
+        } else {
+            Some(vector(&color, &|| "color".to_owned())?)
+        };
+        self.with(|renderer| Ok(renderer.set_geometry_layer_color(layer, color)?))
+    }
+
+    /// `Renderer::set_geometry_layer_opacity`: how much layer `layer` covers
+    /// what is behind it, from 0 (not drawn) to 1 (opaque, the default). Below
+    /// 1 it is drawn blended, after everything opaque. `RangeError` unless the
+    /// layer is 0 to 63 and the opacity between 0 and 1.
+    pub fn set_geometry_layer_opacity(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] opacity: JsValue,
+    ) -> Result<()> {
+        let layer = index(&layer, &|| "layer".to_owned())?;
+        let opacity = number(&opacity, &|| "opacity".to_owned())? as f32;
+        self.with(|renderer| Ok(renderer.set_geometry_layer_opacity(layer, opacity)?))
     }
 
     /// `WgpuAccelerated::set_environment_visible`: hides or shows the voxel
@@ -403,7 +667,9 @@ impl JsWgpuRenderer {
 
     /// `Renderer::upload_asset`: uploads a copy of `mesh` with `instances`
     /// instances and returns their ids. Instances start visible, with the
-    /// identity transform. Ids count up from 0 over all uploads.
+    /// identity transform. Ids count up from 0 over all uploads and are never
+    /// reused. `RangeError` for more triangles or instances than fit into the
+    /// largest buffer of the GPU.
     #[wasm_bindgen(unchecked_return_type = "number[]")]
     pub fn upload_asset(
         &self,
@@ -418,8 +684,34 @@ impl JsWgpuRenderer {
             .collect())
     }
 
+    /// `Renderer::remove_asset`: removes the asset `instance_id` belongs to,
+    /// with all its instances. `RangeError` for an id that was never returned
+    /// by `upload_asset` or whose asset was removed.
+    pub fn remove_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_asset(instance_id)?))
+    }
+
+    /// `Renderer::update_asset`: replaces the geometry of the asset
+    /// `instance_id` belongs to with a copy of `mesh`. Instance ids,
+    /// transforms, colors, opacity, visibility and textures stay. `RangeError`
+    /// for an id that was never returned by `upload_asset` or whose asset was
+    /// removed, and for a mesh that does not fit into the largest buffer of the
+    /// GPU.
+    pub fn update_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        mesh: &JsMesh,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_asset(instance_id, mesh.0.clone())?))
+    }
+
     /// `Renderer::set_asset_transform`. `RangeError` for an id that was never
-    /// returned by `upload_asset`.
+    /// returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_transform(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
@@ -431,7 +723,7 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::set_asset_visibility`. `RangeError` for an id that was never
-    /// returned by `upload_asset`.
+    /// returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_visibility(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
@@ -441,6 +733,11 @@ impl JsWgpuRenderer {
         self.with(|renderer| Ok(renderer.set_asset_visibility(instance_id, visible)?))
     }
 
+    /// `Renderer::set_asset_color`: the color of an instance, multiplied with
+    /// its texture. It is linear RGB with components in 0..1, unlike the colors
+    /// of layers, line strips, markers and billboards, which are sRGB.
+    /// `RangeError` for a component outside that range and for an id that was
+    /// never returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_color(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
@@ -449,6 +746,89 @@ impl JsWgpuRenderer {
         let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
         let color = vector(&color, &|| "color".to_owned())?;
         self.with(|renderer| Ok(renderer.set_asset_color(instance_id, color)?))
+    }
+
+    /// `Renderer::set_asset_opacity`: how much an instance covers what is
+    /// behind it, from 0 (not drawn) to 1 (opaque, as instances start). Below
+    /// 1 it is drawn blended, after everything opaque, the farthest from the
+    /// camera first. `RangeError` for an opacity outside 0..1 and for an id
+    /// that was never returned by `upload_asset` or whose asset was removed.
+    pub fn set_asset_opacity(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] opacity: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        let opacity = number(&opacity, &|| "opacity".to_owned())? as f32;
+        self.with(|renderer| Ok(renderer.set_asset_opacity(instance_id, opacity)?))
+    }
+
+    /// `Renderer::upload_texture`: uploads a texture of `width` by `height`
+    /// pixels of 8 bit sRGB RGBA, rows from the top, and returns its id. `rgba`
+    /// is a `Uint8Array` or a `Uint8ClampedArray` (the data of an `ImageData`)
+    /// of `width * height * 4` bytes. Ids count up from 1 and are not reused.
+    /// `RangeError` (and nothing is uploaded) for a side that is 0 or longer
+    /// than the device takes (8192) and for another number of bytes.
+    pub fn upload_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] width: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] height: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: JsValue,
+    ) -> Result<f64> {
+        let width = integer(&width, 0.0, U32_MAX, &|| "width".to_owned())? as u32;
+        let height = integer(&height, 0.0, U32_MAX, &|| "height".to_owned())? as u32;
+        let id = self.with(|renderer| {
+            let rgba = pixels(&rgba, |len| Ok(renderer.check_texture(width, height, len)?))?;
+            Ok(renderer.upload_texture(width, height, &rgba)?)
+        })?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::set_asset_texture`: puts a texture on an instance, `null`
+    /// takes it off. The color of the instance multiplies the texture, whose
+    /// alpha is ignored. `RangeError` for an instance or a texture that does
+    /// not exist or was removed.
+    pub fn set_asset_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number | null")] texture_id: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        let texture_id = if texture_id.is_null() {
+            None
+        } else {
+            Some(index(&texture_id, &|| "texture_id".to_owned())?)
+        };
+        self.with(|renderer| Ok(renderer.set_asset_texture(instance_id, texture_id)?))
+    }
+
+    /// `Renderer::update_texture`: replaces the pixels of a texture, `rgba` as
+    /// for `upload_texture` and as large. `RangeError` for another number of
+    /// bytes and for a texture that does not exist or was removed.
+    pub fn update_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] texture_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: JsValue,
+    ) -> Result<()> {
+        let texture_id = index(&texture_id, &|| "texture_id".to_owned())?;
+        self.with(|renderer| {
+            let rgba = pixels(&rgba, |len| {
+                renderer.check_texture_update(texture_id, len)?;
+                Ok(())
+            })?;
+            Ok(renderer.update_texture(texture_id, &rgba)?)
+        })
+    }
+
+    /// `Renderer::remove_texture`: removes a texture, the instances and
+    /// billboards that have it are left without one. `RangeError` for a texture
+    /// that does not exist or was removed.
+    pub fn remove_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] texture_id: JsValue,
+    ) -> Result<()> {
+        let texture_id = index(&texture_id, &|| "texture_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_texture(texture_id)?))
     }
 
     /// `Renderer::create_grid`: adds a grid and returns its id. Ids count up
@@ -485,6 +865,144 @@ impl JsWgpuRenderer {
     ) -> Result<()> {
         let grid_id = index(&grid_id, &|| "grid_id".to_owned())?;
         self.with(|renderer| Ok(renderer.remove_grid(grid_id)?))
+    }
+
+    /// `Renderer::create_line_strip`: adds a polyline of `points` (a flat
+    /// `Float32Array` of `3 * n` coordinates, which is the fast path, or `n`
+    /// arrays of 3 numbers, in the world, Y up) with `colors` (sRGB between 0
+    /// and 1: one color for the whole strip or one per point, in either
+    /// form), `width_px` wide on the screen (1 to 32) and hidden by what is
+    /// in front of it when `depth_test` is true. `opacity`, 1 when left out, is
+    /// between 0 (not drawn) and 1 (opaque). Returns its id; ids count up
+    /// from 0 and are not reused. Fewer than 2 points draw nothing.
+    /// `RangeError` (and nothing is changed) for a coordinate that is not
+    /// finite, a number of colors that is neither 1 nor the number of points,
+    /// a color component or opacity outside 0..1, a width outside 1..32 or more than
+    /// 2**20 points; `TypeError` for fields of the wrong type or missing.
+    pub fn create_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "LineDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let description = line_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_line_strip(description)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_line_strip`: replaces the description of a strip,
+    /// checked as by `create_line_strip`. `RangeError` for an id that is not
+    /// a strip (any more) too.
+    pub fn update_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "LineDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let description = line_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_line_strip(id, description)?))
+    }
+
+    /// `Renderer::remove_line_strip`. `RangeError` for an id that is not a
+    /// strip (any more).
+    pub fn remove_line_strip(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_line_strip(id)?))
+    }
+
+    /// `Renderer::create_markers`: adds a set of markers, one `shape`
+    /// (`"sphere"`, `"cube"`, `"cone"` or `"arrow"`, the last two pointing
+    /// along +X) at each of the `positions` (a flat `Float32Array` of `3 * n`
+    /// coordinates, in the world, Y up). `scales` is the edge, diameter or
+    /// arrow length in meters and `colors` are sRGB between 0 and 1, both one
+    /// for all markers or one per marker; `orientations`, which may be left
+    /// out, a quaternion x, y, z, w per marker, and `opacity`, 1 when left out,
+    /// is between 0 (not drawn) and 1 (opaque). Returns its id; ids count up
+    /// from 0, apart from the ids of assets and other things, and are not
+    /// reused. `RangeError` (and nothing is changed) for an unknown shape, a
+    /// length that does not fit, a value that is not finite or out of range or
+    /// more than 2**20 markers; `TypeError` for fields of the wrong type or
+    /// missing.
+    pub fn create_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "MarkersDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let description = markers_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_markers(description)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_markers`: replaces the description of a set, with any
+    /// number of markers, checked as by `create_markers`. `RangeError` for an
+    /// id that is not a set of markers (any more) too.
+    pub fn update_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "MarkersDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let description = markers_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_markers(id, description)?))
+    }
+
+    /// `Renderer::remove_markers`. `RangeError` for an id that is not a set of
+    /// markers (any more).
+    pub fn remove_markers(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_markers(id)?))
+    }
+
+    /// `Renderer::create_billboards`: adds a set of billboards, textured
+    /// rectangles facing the camera, one at each of the `positions` (a flat
+    /// `Float32Array` of `3 * n` coordinates, in the world, Y up). `sizes` are
+    /// width and height, in pixels when `size_in_pixels` is true and else in
+    /// meters. `texture`, which may be left out, is an id of `upload_texture`,
+    /// and `uv_rects`, which may be left out too, the regions of it they show
+    /// (u0 v0 u1 v1). `colors` are sRGB between 0 and 1 and multiply the
+    /// texture; `sizes`, `uv_rects` and `colors` are one for all billboards or
+    /// one per billboard. `opacity`, 1 when left out, is between 0 and 1, and
+    /// without `depth_test` they are drawn over everything. Returns its id;
+    /// ids count up from 0, apart from all other ids, and are not reused.
+    /// `RangeError` (and nothing is changed) for a length that does not fit, a
+    /// value that is not finite or out of range, more than 2**16 billboards
+    /// and a texture that does not exist or was removed; `TypeError` for
+    /// fields of the wrong type or missing.
+    pub fn create_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "BillboardsDescription")] description: JsValue,
+    ) -> Result<f64> {
+        let (description, texture) =
+            billboards_description(&description, &|| "description".to_owned())?;
+        let id = self.with(|renderer| Ok(renderer.create_billboards(description, texture)?))?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::update_billboards`: replaces the description of a set, with
+    /// any number of billboards, checked as by `create_billboards`.
+    /// `RangeError` for an id that is not a set of billboards (any more) too.
+    pub fn update_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "BillboardsDescription")] description: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        let (description, texture) =
+            billboards_description(&description, &|| "description".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_billboards(id, description, texture)?))
+    }
+
+    /// `Renderer::remove_billboards`. `RangeError` for an id that is not a set
+    /// of billboards (any more).
+    pub fn remove_billboards(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] id: JsValue,
+    ) -> Result<()> {
+        let id = index(&id, &|| "id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_billboards(id)?))
     }
 
     /// `Renderer::set_frame_transform`: sets the world pose of the frame

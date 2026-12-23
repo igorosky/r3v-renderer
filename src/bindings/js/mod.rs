@@ -71,6 +71,67 @@ export interface GridDescription {
     pose?: TwistLike;
 }
 
+/** A polyline drawn as a strip of quads `width_px` wide on the screen (1 to
+ * 32), at any distance. `points` are world coordinates, Y up: a flat
+ * `Float32Array` of `3 * n` numbers (the fast path for long paths) or `n`
+ * arrays of 3 numbers; fewer than 2 draw nothing, at most 2**20, every
+ * coordinate finite. `colors` are sRGB, components between 0 and 1, in the same
+ * form: 1 color for the whole strip or 1 per point, which is interpolated
+ * between the points in linear space. `depth_test` true lets voxels and meshes
+ * in front hide the strip, false draws it over everything. `opacity` is between
+ * 0 (not drawn) and 1 (opaque, also when it is left out), every other field is
+ * required. */
+export interface LineDescription {
+    points: Float32Array | Vec3[];
+    colors: Float32Array | Vec3[];
+    width_px: number;
+    depth_test: boolean;
+    opacity?: number;
+}
+
+/** Many markers of one shape, set in one call. `positions` are world
+ * coordinates, Y up: a flat `Float32Array` of `3 * n` numbers (or `n` arrays
+ * of 3 numbers), at most 2**20 markers, every coordinate finite. `scales` is
+ * the edge (cube), diameter (sphere, base of a cone, which is as long) or
+ * length (arrow) in meters, finite and at least 0. `colors` are sRGB,
+ * components between 0 and 1. `scales` and `colors` hold one value for all
+ * markers or one per marker. `orientations` hold a quaternion x, y, z, w per
+ * marker (normalized, not all zeros); without them no marker is turned. Cones
+ * and arrows point along +X before they are turned. `opacity` is between 0 (not
+ * drawn) and 1 (opaque, also when it is left out). */
+export interface MarkersDescription {
+    shape: "sphere" | "cube" | "cone" | "arrow";
+    positions: Float32Array | Vec3[];
+    scales: Float32Array | number[];
+    colors: Float32Array | Vec3[];
+    orientations?: Float32Array | Vec4[] | null;
+    opacity?: number;
+}
+
+/** Textured rectangles facing the camera, set in one call. `positions` are
+ * their centers in world coordinates, Y up: a flat `Float32Array` of `3 * n`
+ * numbers (or `n` arrays of 3 numbers), at most 2**16 billboards, every
+ * coordinate finite. `sizes` are width and height, finite and at least 0: in
+ * pixels of the frame when `size_in_pixels` is true, else in meters. `texture`
+ * is an id of `upload_texture`, whose alpha says how much of each pixel a
+ * billboard covers; without one they are drawn in their colors alone.
+ * `uv_rects` are the regions of the texture they show, u0 v0 u1 v1 with (0, 0)
+ * its top left corner; without them the whole texture. `colors` are sRGB,
+ * components between 0 and 1, and multiply the texture. `sizes`, `uv_rects`
+ * and `colors` hold one value for all billboards or one per billboard.
+ * `opacity` is between 0 (not drawn) and 1 (also when it is left out). With
+ * `depth_test` false they are drawn over everything. */
+export interface BillboardsDescription {
+    texture?: number | null;
+    positions: Float32Array | Vec3[];
+    sizes: Float32Array | [number, number][];
+    size_in_pixels: boolean;
+    uv_rects?: Float32Array | Vec4[] | null;
+    colors: Float32Array | Vec3[];
+    opacity?: number;
+    depth_test: boolean;
+}
+
 export interface TerrainColoring {
     height_coloring_enabled?: boolean;
     relative_to_robot?: boolean;
@@ -212,6 +273,18 @@ fn flag_property(object: &JsValue, key: &str, what: What) -> Result<bool> {
     if value.is_undefined() {
         return Ok(false);
     }
+    value.as_bool().ok_or_else(|| {
+        type_error(format!(
+            "{}.{key} is not a boolean (got {})",
+            what(),
+            describe(&value)
+        ))
+    })
+}
+
+/// `object[key]`, which has to be a boolean.
+fn boolean_property(object: &JsValue, key: &str, what: What) -> Result<bool> {
+    let value = property(object, key, what)?;
     value.as_bool().ok_or_else(|| {
         type_error(format!(
             "{}.{key} is not a boolean (got {})",

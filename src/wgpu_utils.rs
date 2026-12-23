@@ -18,6 +18,80 @@ pub const BASIC_VERTEX_BUFFER_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBuf
     ],
 };
 
+/// Frees `buffer`. Dropping it is not enough: on the web that leaves the
+/// memory to the JavaScript garbage collector. What is queued for it is
+/// submitted first, a submission can not use a destroyed buffer.
+pub fn destroy_buffer(queue: &wgpu::Queue, buffer: wgpu::Buffer) {
+    queue.submit([]);
+    buffer.destroy();
+}
+
+/// Puts `new` in place of `buffer`, which is freed as by `destroy_buffer`.
+pub fn replace_buffer(queue: &wgpu::Queue, buffer: &mut wgpu::Buffer, new: wgpu::Buffer) {
+    destroy_buffer(queue, std::mem::replace(buffer, new));
+}
+
+/// Frees `texture`, for the same reason and in the same way as
+/// `destroy_buffer`.
+pub fn destroy_texture(queue: &wgpu::Queue, texture: wgpu::Texture) {
+    queue.submit([]);
+    texture.destroy();
+}
+
+/// The color target of a pipeline drawing into `format`. A transparent one
+/// blends by the alpha the shader returns, which leaves the frame opaque.
+pub fn color_target(
+    format: wgpu::TextureFormat,
+    transparent: bool,
+) -> Option<wgpu::ColorTargetState> {
+    Some(wgpu::ColorTargetState {
+        format,
+        blend: Some(if transparent {
+            wgpu::BlendState::ALPHA_BLENDING
+        } else {
+            wgpu::BlendState::REPLACE
+        }),
+        write_mask: wgpu::ColorWrites::ALL,
+    })
+}
+
+/// The depth test of a pipeline. A transparent one is hidden by what is in
+/// front, but hides nothing itself.
+pub fn depth_state(transparent: bool) -> Option<wgpu::DepthStencilState> {
+    Some(wgpu::DepthStencilState {
+        format: wgpu::TextureFormat::Depth32Float,
+        depth_write_enabled: Some(!transparent),
+        depth_compare: Some(wgpu::CompareFunction::Less),
+        stencil: wgpu::StencilState::default(),
+        bias: wgpu::DepthBiasState::default(),
+    })
+}
+
+/// How many elements of `stride` bytes a buffer of at most `max_bytes` holds.
+pub fn buffer_room(max_bytes: u64, stride: u64) -> usize {
+    usize::try_from(max_bytes / stride).unwrap_or(usize::MAX)
+}
+
+/// `capacity` doubled until `required` fit, but no more than the `room` there
+/// is for a buffer. Never less than `required`: what does not fit is left to
+/// fail where the buffer is made.
+pub fn grown_capacity(mut capacity: usize, required: usize, room: usize) -> usize {
+    while capacity < required {
+        capacity = capacity.saturating_mul(2);
+    }
+    capacity.min(room).max(required)
+}
+
+#[test]
+fn buffers_grow_no_further_than_there_is_room() {
+    assert_eq!(grown_capacity(4, 3, 100), 4);
+    assert_eq!(grown_capacity(4, 9, 100), 16);
+    assert_eq!(grown_capacity(64, 65, 100), 100);
+    assert_eq!(grown_capacity(64, 100, 100), 100);
+    // What does not fit is left to fail where the buffer is made
+    assert_eq!(grown_capacity(64, 101, 100), 101);
+}
+
 pub fn create_draw_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vertex Arena Draw Buffer"),
@@ -180,6 +254,18 @@ pub(crate) mod test_support {
 
     impl TestGpu {
         pub fn new() -> Self {
+            Self::with_limits(wgpu::Limits::default())
+        }
+
+        /// A device whose largest buffer is `max_bytes`.
+        pub fn with_max_buffer_size(max_bytes: u64) -> Self {
+            Self::with_limits(wgpu::Limits {
+                max_buffer_size: max_bytes,
+                ..Default::default()
+            })
+        }
+
+        fn with_limits(required_limits: wgpu::Limits) -> Self {
             static LOCK: Mutex<()> = Mutex::new(());
             let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let instance = wgpu::Instance::default();
@@ -188,8 +274,11 @@ pub(crate) mod test_support {
             )
             .expect("no wgpu adapter available");
             let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                    .expect("failed to create wgpu device");
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits,
+                    ..Default::default()
+                }))
+                .expect("failed to create wgpu device");
             Self {
                 device,
                 queue,
