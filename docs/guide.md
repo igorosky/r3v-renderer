@@ -222,6 +222,7 @@ renderer.remove_asset(ids[0]);            // the asset goes, ids[1] with it
 - The GPU memory of removed and replaced meshes and instances is used again, so
   a marker or a robot model that is replaced over and over does not grow it.
   The buffers do not shrink.
+- Textures from `upload_texture` are not freed by removing assets.
 - An upload with 0 instances keeps nothing, there would be no id to remove the
   mesh with.
 

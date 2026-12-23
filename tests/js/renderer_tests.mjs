@@ -1130,6 +1130,48 @@ async function renderer_update_asset_checks_arguments() {
     check(same([...await renderNow(renderer, camera, w, h)], before));
 }
 
+// Dropping a buffer does nothing on the web, its memory comes back only when
+// the JavaScript object is collected.
+async function renderer_destroys_replaced_asset_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const destroyed = [];
+    const destroy = GPUBuffer.prototype.destroy;
+    GPUBuffer.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    const taken = () => destroyed.splice(0).sort();
+
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const camera = new rr.OrbitCamera();
+    const [kept] = renderer.upload_asset(mesh, 1);
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const same_frame = async () => same([...await renderNow(renderer, camera, w, h)], before);
+
+    // More instances than the instance buffers hold at first
+    const many = renderer.upload_asset(mesh, 1024);
+    check(same(taken(), ["Asset Color Buffer", "Asset Transform Buffer"]), "instance growth");
+    for (const id of many) {
+        renderer.set_asset_visibility(id, false);
+    }
+    check(await same_frame());
+
+    // More vertices than the vertex buffer holds at first
+    renderer.update_asset(many[0], new rr.Mesh(Array(350_000).fill(FRONT_TRIANGLE)));
+    check(same(taken(), ["Asset Vertex Buffer"]), "vertex growth");
+    check(await same_frame());
+
+    // Closing the hole the big mesh leaves in front of another one
+    const [last] = renderer.upload_asset(mesh, 1);
+    renderer.set_asset_visibility(last, false);
+    check(same(taken(), []), "nothing replaced");
+    renderer.remove_asset(many[0]);
+    check(same(taken(), ["Asset Vertex Buffer"]), "compaction");
+    check(await same_frame());
+    renderer.remove_asset(kept);
+}
+
 async function renderer_resize_restarts_readback() {
     const renderer = await makeRenderer(32, 32);
     renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
@@ -1754,6 +1796,7 @@ const TEST_CASES = [
     renderer_upload_checks_arguments,
     renderer_rejects_removed_instances,
     renderer_update_asset_checks_arguments,
+    renderer_destroys_replaced_asset_buffers,
     renderer_resize_restarts_readback,
     renderer_is_busy_while_rendering,
     renderer_survives_a_detached_out,

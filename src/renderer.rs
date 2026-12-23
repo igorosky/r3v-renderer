@@ -247,12 +247,13 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
     }
 
     /// Sets the instances in `slots` to `value`, making room for them.
-    fn fill(&mut self, device: &wgpu::Device, slots: Range<usize>, value: T) {
+    fn fill(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slots: Range<usize>, value: T) {
         if slots.end > self.capacity {
             while self.capacity < slots.end {
                 self.capacity *= 2;
             }
-            self.buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
+            let new_buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
+            replace_buffer(queue, &mut self.buffer, new_buffer);
         }
         if slots.end > self.values.len() {
             self.values.resize(slots.end, value);
@@ -396,6 +397,15 @@ fn asset_vertices(mesh: &mesh::Mesh) -> Vec<AssetVertex> {
             uv,
         })
         .collect()
+}
+
+/// Puts `new` in place of `buffer` and frees the old one. Dropping it is not
+/// enough: on the web that leaves the memory to the JavaScript garbage
+/// collector. What is queued for the old buffer is submitted first, a
+/// submission can not use a destroyed buffer.
+fn replace_buffer(queue: &wgpu::Queue, buffer: &mut wgpu::Buffer, new: wgpu::Buffer) {
+    queue.submit([]);
+    std::mem::replace(buffer, new).destroy();
 }
 
 fn create_asset_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
@@ -576,9 +586,14 @@ impl Assets {
             instance_count: instances as u32,
         };
         let slots = asset.slots();
-        self.transforms
-            .fill(device, slots.clone(), geometry::RealTwist::identity());
-        self.colors.fill(device, slots.clone(), DEFAULT_ASSET_COLOR);
+        self.transforms.fill(
+            device,
+            queue,
+            slots.clone(),
+            geometry::RealTwist::identity(),
+        );
+        self.colors
+            .fill(device, queue, slots.clone(), DEFAULT_ASSET_COLOR);
         if slots.end > self.visible.len() {
             self.visible.resize(slots.end, true);
             self.textures.resize(slots.end, 0);
@@ -667,7 +682,7 @@ impl Assets {
             used += asset.vertex_count;
         }
         queue.submit(Some(encoder.finish()));
-        self.vertex_buffer = new_buffer;
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
         self.vertex_ranges.reset(used);
     }
 
@@ -748,7 +763,7 @@ impl Assets {
             );
             queue.submit(Some(encoder.finish()));
         }
-        self.vertex_buffer = new_buffer;
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
         self.vertex_capacity = new_capacity;
     }
 }
@@ -2603,6 +2618,9 @@ mod tests {
         let red = renderer.upload_asset(flat_mesh(1), 1);
         renderer.set_asset_color(red[0], [1.0, 0.0, 0.0]);
         renderer.set_asset_transform(red[0], at(0.8));
+        // Red moves down when the asset before it goes, its texture with it
+        let gray = renderer.upload_texture(1, 1, &[128, 128, 128, 255]);
+        renderer.set_asset_texture(red[0], Some(gray));
         let before = frame(&mut renderer);
         let has = |frame: &[u8], bgr: [bool; 3]| {
             frame
