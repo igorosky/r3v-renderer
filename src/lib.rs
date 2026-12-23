@@ -110,6 +110,7 @@ struct ReadmeDoctests;
 
 mod bindings;
 mod hypsometric_colormap;
+mod range_allocator;
 mod turbo_colormap;
 mod vertex_arena;
 mod wgpu_utils;
@@ -192,7 +193,8 @@ pub trait Renderer {
     /// [`Tesselator::get_output_geometry_delta`]
     type GeometryDelta;
 
-    /// Identifies one instance of an asset
+    /// Identifies one instance of an asset. It belongs to the upload that
+    /// returned it and is never used again.
     type AssetInstanceId;
     /// A mesh to upload
     type AssetDescription;
@@ -241,6 +243,17 @@ pub trait Renderer {
         description: Self::AssetDescription,
         instances: usize,
     ) -> Vec<Self::AssetInstanceId>;
+    /// Removes the asset `instance_id` belongs to, with all its instances. Ids
+    /// are never reused. Panics for an id that was removed or never made.
+    fn remove_asset(&mut self, instance_id: Self::AssetInstanceId);
+    /// Replaces the geometry of the asset `instance_id` belongs to. Instance
+    /// ids, transforms, colors, visibility and textures stay. Panics for an id
+    /// that was removed or never made.
+    fn update_asset(
+        &mut self,
+        instance_id: Self::AssetInstanceId,
+        description: Self::AssetDescription,
+    );
     /// Moves an instance.
     fn set_asset_transform(
         &mut self,

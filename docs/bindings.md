@@ -106,6 +106,12 @@ Differences from the other languages:
   and `set_geometry_layer_color(layer, [r, g, b] | null)`. A layer is an
   integer from 0 to 63, anything else is a `RangeError` (a `TypeError` for a
   non number), and so is a color component outside 0..1.
+- Removing and updating assets (see the
+  [guide](guide.md#removing-and-updating)) is JavaScript and Rust only so far:
+  `remove_asset(instance_id)` and `update_asset(instance_id, mesh)`. An id that
+  was removed or never returned by `upload_asset` is a `RangeError` (nothing is
+  changed), here and in `set_asset_transform`, `set_asset_visibility` and
+  `set_asset_color`.
 - Line strips (see the [guide](guide.md#lines)) are JavaScript and Rust only so
   far: `create_line_strip(description)` returns an id,
   `update_line_strip(id, description)` and `remove_line_strip(id)`. The

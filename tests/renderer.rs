@@ -7,7 +7,7 @@ use common::{block_voxels, voxel_groups};
 use r3v_renderer::{
     Camera, Renderer, Tesselator,
     camera::OrbitCamera,
-    geometry::{PointI, RealTriangle},
+    geometry::{PointI, RealTriangle, RealTwist, Vector3D},
     mesh::Mesh,
     renderer::{
         DEFAULT_BACKGROUND_COLOR, DEFAULT_COLOR_DEPTH_RANGE, TerrainColoring, WgpuAccelerated,
@@ -355,4 +355,162 @@ fn replacing_the_voxels_renders_only_the_new_ones() {
     tesselator.replace_input_geometry(&[]);
     feed(&mut tesselator, &mut renderer);
     assert_eq!(render(&mut renderer), empty);
+}
+
+/// Looks straight down at `(2, BLOCK_TOP, 1)` with +X to the right and -Z up:
+/// a triangle in the plane at `BLOCK_TOP` that covers `x` from 1 or less to
+/// the edge of the frame on one side of the view.
+fn flat_triangle([v0, v1, v2]: [[f32; 2]; 3]) -> RealTriangle {
+    let at = |[x, z]: [f32; 2]| [x, BLOCK_TOP, z];
+    RealTriangle {
+        v0: at(v0),
+        v1: at(v1),
+        v2: at(v2),
+    }
+}
+
+fn mesh(triangles: Vec<RealTriangle>) -> Mesh {
+    Mesh {
+        triangles,
+        uvs: None,
+    }
+}
+
+/// A triangle over the whole view.
+fn covering() -> RealTriangle {
+    flat_triangle([[-40.0, 41.0], [42.0, 41.0], [2.0, -39.0]])
+}
+
+/// A triangle over the left half of the view, short of its middle.
+fn left_half() -> RealTriangle {
+    flat_triangle([[-40.0, 1.0], [1.0, 41.0], [1.0, -39.0]])
+}
+
+/// A triangle over the right half of the view, short of its middle.
+fn right_half() -> RealTriangle {
+    flat_triangle([[40.0, 1.0], [3.0, -39.0], [3.0, 41.0]])
+}
+
+/// The pixel `x` pixels from the left of the middle row, as BGR.
+fn in_middle_row(frame: &[u8], x: u32) -> [u8; 3] {
+    let offset = ((SIZE / 2 * SIZE + x) * 4) as usize;
+    [frame[offset], frame[offset + 1], frame[offset + 2]]
+}
+
+const LEFT: u32 = SIZE / 4;
+const RIGHT: u32 = SIZE * 3 / 4;
+
+fn moved(x: f32, y: f32, z: f32) -> RealTwist {
+    let mut twist = RealTwist::identity();
+    twist.linear = Vector3D { x, y, z };
+    twist
+}
+
+#[test]
+fn removed_asset_is_not_drawn() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(mesh(vec![covering()]), 2);
+    assert_ne!(middle(&render(&mut renderer)), [0; 3], "not in view");
+
+    renderer.remove_asset(ids[1]);
+    assert!(render(&mut renderer).chunks(4).all(|p| p[..3] == [0; 3]));
+}
+
+#[test]
+fn update_asset_replaces_geometry() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(mesh(vec![left_half()]), 1);
+    renderer.set_asset_color(ids[0], [1.0, 0.0, 0.0]);
+    let frame = render(&mut renderer);
+    let color = in_middle_row(&frame, LEFT);
+    assert!(color[2] > 0 && color[..2] == [0; 2], "{color:?}");
+    assert_eq!(in_middle_row(&frame, RIGHT), [0; 3]);
+
+    renderer.update_asset(ids[0], mesh(vec![right_half()]));
+    let frame = render(&mut renderer);
+    assert_eq!(in_middle_row(&frame, LEFT), [0; 3]);
+    assert_eq!(in_middle_row(&frame, RIGHT), color);
+}
+
+#[test]
+fn update_keeps_transform_color_and_visibility() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // Both meshes are 100 to the side of the view, only the transform brings
+    // them into it
+    let away = |size: f32| {
+        mesh(vec![flat_triangle([
+            [102.0 - size, 1.0 + size],
+            [102.0 + size, 1.0 + size],
+            [102.0, 1.0 - size],
+        ])])
+    };
+    let ids = renderer.upload_asset(away(2.0), 1);
+    renderer.set_asset_transform(ids[0], moved(-100.0, 0.0, 0.0));
+    renderer.set_asset_color(ids[0], [0.0, 1.0, 0.0]);
+    renderer.set_asset_visibility(ids[0], false);
+
+    renderer.update_asset(ids[0], away(3.0));
+    assert_eq!(middle(&render(&mut renderer)), [0; 3], "shown again");
+
+    renderer.set_asset_visibility(ids[0], true);
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(g > 0 && b == 0 && r == 0, "{:?}", [b, g, r]);
+}
+
+#[test]
+fn update_asset_can_change_triangle_count() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let small = || mesh(vec![flat_triangle([[1.0, 2.0], [3.0, 2.0], [2.0, 0.0]])]);
+    let ids = renderer.upload_asset(small(), 1);
+    renderer.set_asset_color(ids[0], [1.0, 0.0, 0.0]);
+    // Another asset after it, which has to stay drawn whatever moves
+    let other = renderer.upload_asset(mesh(vec![left_half()]), 1);
+    renderer.set_asset_color(other[0], [0.0, 1.0, 0.0]);
+    renderer.set_asset_transform(other[0], moved(0.0, -0.1, 0.0));
+    let first = render(&mut renderer);
+    assert_ne!(middle(&first), [0; 3], "not in view");
+    assert_ne!(in_middle_row(&first, LEFT), [0; 3], "not in view");
+    assert_eq!(in_middle_row(&first, RIGHT), [0; 3]);
+
+    // 1500 squares of 1 x 1, in 50 columns and 30 rows around the view
+    let squares = (0..1500)
+        .flat_map(|k| {
+            let (x, z) = ((k % 50) as f32 - 23.0, (k / 50) as f32 - 14.0);
+            [
+                flat_triangle([[x, z + 1.0], [x + 1.0, z + 1.0], [x + 1.0, z]]),
+                flat_triangle([[x, z + 1.0], [x + 1.0, z], [x, z]]),
+            ]
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(squares.len(), 3000);
+    renderer.update_asset(ids[0], mesh(squares));
+    let frame = render(&mut renderer);
+    let [b, g, r] = in_middle_row(&frame, RIGHT);
+    assert!(r > 0 && g == 0 && b == 0, "{:?}", [b, g, r]);
+    assert_eq!(in_middle_row(&frame, RIGHT), middle(&frame));
+    // The other asset lies below the squares
+    assert_eq!(in_middle_row(&frame, LEFT), middle(&frame));
+    for pixel in frame.chunks(4) {
+        assert!(pixel[2] > 0, "a hole in the squares");
+    }
+
+    renderer.update_asset(ids[0], small());
+    assert_eq!(render(&mut renderer), first);
+}
+
+#[test]
+fn removed_asset_ids_are_never_reused() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let removed = renderer.upload_asset(mesh(vec![covering()]), 2);
+    renderer.remove_asset(removed[0]);
+    let next = renderer.upload_asset(mesh(vec![covering()]), 2);
+    assert!(
+        removed.iter().all(|id| *id < next[0]),
+        "{removed:?} and {next:?}"
+    );
 }

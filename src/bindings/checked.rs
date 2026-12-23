@@ -265,11 +265,10 @@ impl CheckedTesselator {
 
 /// `WgpuAccelerated`, which panics on a frame size the GPU cannot take, on
 /// rendering before it is configured, on a too small frame buffer, on
-/// unknown instances and grids and on grids it can not draw.
+/// unknown or removed instances and grids and on grids it can not draw.
 pub(crate) struct CheckedRenderer {
     renderer: WgpuAccelerated,
     configuration: Option<WgpuAcceleratedConfiguration>,
-    instance_count: u64,
 }
 
 impl CheckedRenderer {
@@ -300,7 +299,6 @@ impl CheckedRenderer {
         Ok(Self {
             renderer,
             configuration: None,
-            instance_count: 0,
         })
     }
 
@@ -418,16 +416,19 @@ impl CheckedRenderer {
     /// is uploaded.
     pub(crate) fn check_upload(&self, mesh: &Mesh, instances: u64) -> Result<()> {
         // The renderer keeps vertex and instance offsets in u32
-        let fits = self
-            .instance_count
+        let count = self.renderer.asset_instance_count();
+        let fits = count
             .checked_add(instances)
             .is_some_and(|count| count <= u64::from(u32::MAX));
         if !fits {
             return Err(Error::invalid_argument(format!(
-                "{instances} more instances do not fit next to the {} uploaded",
-                self.instance_count
+                "{instances} more instances do not fit next to the {count} there are"
             )));
         }
+        Self::check_mesh(mesh)
+    }
+
+    fn check_mesh(mesh: &Mesh) -> Result<()> {
         if mesh.triangles.len() > (u32::MAX / 3) as usize {
             return Err(Error::invalid_argument(format!(
                 "mesh has {} triangles, too many for one asset",
@@ -440,20 +441,32 @@ impl CheckedRenderer {
     pub(crate) fn upload_asset(&mut self, mesh: Mesh, instances: u64) -> Result<Vec<u64>> {
         self.check_upload(&mesh, instances)?;
         // Checked to fit in u32
-        let ids = self.renderer.upload_asset(mesh, instances as usize);
-        self.instance_count += instances;
-        Ok(ids)
+        Ok(self.renderer.upload_asset(mesh, instances as usize))
     }
 
     fn check_instance(&self, instance_id: u64) -> Result<()> {
-        if instance_id < self.instance_count {
+        if self.renderer.has_asset_instance(instance_id) {
             Ok(())
         } else {
             Err(Error::out_of_range(format!(
-                "instance {instance_id} does not exist, {} were uploaded",
-                self.instance_count
+                "instance {instance_id} does not exist or was removed"
             )))
         }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_asset(&mut self, instance_id: u64) -> Result<()> {
+        self.check_instance(instance_id)?;
+        self.renderer.remove_asset(instance_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_asset(&mut self, instance_id: u64, mesh: Mesh) -> Result<()> {
+        self.check_instance(instance_id)?;
+        Self::check_mesh(&mesh)?;
+        self.renderer.update_asset(instance_id, mesh);
+        Ok(())
     }
 
     pub(crate) fn set_asset_transform(

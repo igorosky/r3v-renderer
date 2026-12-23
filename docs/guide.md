@@ -201,6 +201,30 @@ renderer.set_asset_visibility(ids[1], false);
 - `upload_texture(width, height, rgba)` and `set_asset_texture(id, Some(texture))`
   put a texture on a mesh with UV coordinates (Rust only).
 
+### Removing and updating
+
+```rust
+renderer.update_asset(ids[0], new_mesh);  // new geometry for both instances
+renderer.remove_asset(ids[0]);            // the asset goes, ids[1] with it
+```
+
+- An instance id belongs to one asset, the upload that returned it. Ids count
+  up from 0 over all uploads and are never reused, so an id that was kept past
+  a removal can not change another object.
+- `remove_asset(id)` removes the asset `id` belongs to, with all its instances.
+  Any of its ids will do.
+- `update_asset(id, mesh)` replaces the geometry of that asset, with any number
+  of triangles. Instance ids, transforms, colors, visibility and textures stay;
+  the texture coordinates are those of the new mesh. To only move an instance,
+  set its transform instead.
+- A removed or never returned id panics in Rust (`RangeError` in JavaScript,
+  where nothing is changed).
+- The GPU memory of removed and replaced meshes and instances is used again, so
+  a marker or a robot model that is replaced over and over does not grow it.
+  The buffers do not shrink.
+- An upload with 0 instances keeps nothing, there would be no id to remove the
+  mesh with.
+
 ## Robots
 
 ```rust

@@ -2,10 +2,13 @@
 //!
 //! See the [crate docs](crate) for an example.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use crate::wgpu_utils::*;
-use crate::{Renderer, camera, geometry, grid, lines, mesh, vertex_arena::VertexArena};
+use crate::{
+    Renderer, camera, geometry, grid, lines, mesh, range_allocator::RangeAllocator,
+    vertex_arena::VertexArena,
+};
 
 /// Black
 pub const DEFAULT_BACKGROUND_COLOR: [f32; 3] = [0.0; 3];
@@ -243,19 +246,24 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
         }
     }
 
-    fn len(&self) -> usize {
-        self.values.len()
-    }
-
-    fn extend(&mut self, device: &wgpu::Device, value: T, count: usize) {
-        let required = self.values.len() + count;
-        if required > self.capacity {
-            while self.capacity < required {
+    /// Sets the instances in `slots` to `value`, making room for them.
+    fn fill(&mut self, device: &wgpu::Device, slots: Range<usize>, value: T) {
+        if slots.end > self.capacity {
+            while self.capacity < slots.end {
                 self.capacity *= 2;
             }
             self.buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
         }
-        self.values.extend(std::iter::repeat_n(value, count));
+        if slots.end > self.values.len() {
+            self.values.resize(slots.end, value);
+        }
+        self.values[slots].fill(value);
+        self.dirty = true;
+    }
+
+    /// Keeps the slots in `kept` only, moved together in that order.
+    fn compact(&mut self, kept: &[Range<usize>]) {
+        self.values = gather(&self.values, kept);
         self.dirty = true;
     }
 
@@ -277,10 +285,30 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
     }
 }
 
+/// The values in `slots`, one range after the other.
+fn gather<T: Copy>(values: &[T], slots: &[Range<usize>]) -> Vec<T> {
+    slots
+        .iter()
+        .flat_map(|slots| &values[slots.clone()])
+        .copied()
+        .collect()
+}
+
+impl Asset {
+    fn slots(&self) -> Range<usize> {
+        self.first_instance as usize..(self.first_instance + self.instance_count) as usize
+    }
+}
+
+/// The meshes and their instances. An instance id is never used again, the
+/// room in the buffers is: a removed asset's vertex range and instance slots
+/// go to later ones.
 struct Assets {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
-    vertex_count: usize,
+    vertex_ranges: RangeAllocator,
+    instance_slots: RangeAllocator,
+    // By instance slot
     transforms: InstanceData<geometry::RealTwist>,
     colors: InstanceData<[f32; 3]>,
     visible: Vec<bool>,
@@ -288,7 +316,10 @@ struct Assets {
     texture_bind_groups: Vec<wgpu::BindGroup>,
     texture_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
-    assets: Vec<Asset>,
+    /// By the id of the first instance, the others follow it
+    assets: BTreeMap<u64, Asset>,
+    /// The id of the first instance of the next upload
+    next_id: u64,
 }
 
 fn draw_runs(visible: &[bool], textures: &[usize], first: u32) -> Vec<(Range<u32>, usize)> {
@@ -420,7 +451,8 @@ impl Assets {
         let mut assets = Self {
             vertex_buffer: create_asset_vertex_buffer(device, INITIAL_ASSET_VERTEX_CAPACITY),
             vertex_capacity: INITIAL_ASSET_VERTEX_CAPACITY,
-            vertex_count: 0,
+            vertex_ranges: RangeAllocator::default(),
+            instance_slots: RangeAllocator::default(),
             transforms: InstanceData::new(device, "Asset Transform Buffer"),
             colors: InstanceData::new(device, "Asset Color Buffer"),
             visible: Vec::new(),
@@ -435,7 +467,8 @@ impl Assets {
                 min_filter: wgpu::FilterMode::Linear,
                 ..Default::default()
             }),
-            assets: Vec::new(),
+            assets: BTreeMap::new(),
+            next_id: 0,
         };
         assets.upload_texture(device, queue, 1, 1, &[255; 4]);
         assets
@@ -502,62 +535,185 @@ impl Assets {
         self.assets.is_empty()
     }
 
+    /// Takes room for `vertices` and writes them there. Returns where.
+    fn write_vertices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[AssetVertex],
+    ) -> u32 {
+        let used = self.vertex_ranges.end();
+        let offset = self.vertex_ranges.allocate(vertices.len() as u32);
+        self.reserve_vertices(device, queue, used);
+        queue.write_buffer(
+            &self.vertex_buffer,
+            offset as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+            bytemuck::cast_slice(vertices),
+        );
+        offset
+    }
+
+    /// Returns the id of the first instance. Without instances nothing is
+    /// kept: there would be no id to remove the mesh with.
     fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vertices: &[AssetVertex],
         instances: usize,
-    ) -> usize {
-        self.reserve_vertices(device, queue, vertices.len());
-        queue.write_buffer(
-            &self.vertex_buffer,
-            self.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
-            bytemuck::cast_slice(vertices),
-        );
-        let first_instance = self.transforms.len();
-        self.transforms
-            .extend(device, geometry::RealTwist::identity(), instances);
-        self.colors.extend(device, DEFAULT_ASSET_COLOR, instances);
-        self.visible.extend(std::iter::repeat_n(true, instances));
-        self.textures.extend(std::iter::repeat_n(0, instances));
-        self.assets.push(Asset {
-            vertex_offset: self.vertex_count as u32,
+    ) -> u64 {
+        let first_id = self.next_id;
+        if instances == 0 {
+            return first_id;
+        }
+        self.next_id += instances as u64;
+        let vertex_offset = self.write_vertices(device, queue, vertices);
+        let first_instance = self.instance_slots.allocate(instances as u32);
+        let asset = Asset {
+            vertex_offset,
             vertex_count: vertices.len() as u32,
-            first_instance: first_instance as u32,
+            first_instance,
             instance_count: instances as u32,
+        };
+        let slots = asset.slots();
+        self.transforms
+            .fill(device, slots.clone(), geometry::RealTwist::identity());
+        self.colors.fill(device, slots.clone(), DEFAULT_ASSET_COLOR);
+        if slots.end > self.visible.len() {
+            self.visible.resize(slots.end, true);
+            self.textures.resize(slots.end, 0);
+        }
+        self.visible[slots.clone()].fill(true);
+        self.textures[slots].fill(0);
+        self.assets.insert(first_id, asset);
+        first_id
+    }
+
+    /// The asset of the instance `id`, and the id of its first instance.
+    fn find(&self, id: u64) -> Option<(u64, &Asset)> {
+        self.assets
+            .range(..=id)
+            .next_back()
+            .filter(|&(&first_id, asset)| id - first_id < u64::from(asset.instance_count))
+            .map(|(&first_id, asset)| (first_id, asset))
+    }
+
+    /// As `find`, for an instance that has to exist.
+    fn expect(&self, id: u64) -> (u64, &Asset) {
+        self.find(id)
+            .unwrap_or_else(|| panic!("asset instance {id} does not exist"))
+    }
+
+    /// Where the instance `id` is in the instance buffers.
+    fn slot(&self, id: u64) -> usize {
+        let (first_id, asset) = self.expect(id);
+        asset.first_instance as usize + (id - first_id) as usize
+    }
+
+    fn remove(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64) {
+        let (first_id, _) = self.expect(id);
+        let asset = self.assets.remove(&first_id).expect("found above");
+        self.vertex_ranges
+            .release(asset.vertex_offset, asset.vertex_count);
+        self.instance_slots
+            .release(asset.first_instance, asset.instance_count);
+        self.compact_fragmented(device, queue);
+    }
+
+    /// Replaces the vertices of the asset of the instance `id`.
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        vertices: &[AssetVertex],
+    ) {
+        let (first_id, asset) = self.expect(id);
+        let (old_offset, old_count) = (asset.vertex_offset, asset.vertex_count);
+        self.vertex_ranges.release(old_offset, old_count);
+        let vertex_offset = self.write_vertices(device, queue, vertices);
+        let asset = self.assets.get_mut(&first_id).expect("found above");
+        asset.vertex_offset = vertex_offset;
+        asset.vertex_count = vertices.len() as u32;
+        self.compact_fragmented(device, queue);
+    }
+
+    /// Moves the vertices or the instances together once more than half of the
+    /// room they are spread over is free.
+    fn compact_fragmented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.vertex_ranges.is_fragmented() {
+            self.compact_vertices(device, queue);
+        }
+        if self.instance_slots.is_fragmented() {
+            self.compact_instances();
+        }
+    }
+
+    fn compact_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let new_buffer = create_asset_vertex_buffer(device, self.vertex_capacity);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Asset Vertex Buffer Compact Encoder"),
         });
-        self.vertex_count += vertices.len();
-        first_instance
+        let mut used = 0;
+        for asset in self.assets.values_mut() {
+            encoder.copy_buffer_to_buffer(
+                &self.vertex_buffer,
+                asset.vertex_offset as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                &new_buffer,
+                used as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                asset.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+            );
+            asset.vertex_offset = used;
+            used += asset.vertex_count;
+        }
+        queue.submit(Some(encoder.finish()));
+        self.vertex_buffer = new_buffer;
+        self.vertex_ranges.reset(used);
     }
 
-    fn set_transform(&mut self, instance: usize, transform: geometry::RealTwist) {
-        self.transforms.set(instance, transform);
+    fn compact_instances(&mut self) {
+        let kept: Vec<Range<usize>> = self.assets.values().map(Asset::slots).collect();
+        self.transforms.compact(&kept);
+        self.colors.compact(&kept);
+        self.visible = gather(&self.visible, &kept);
+        self.textures = gather(&self.textures, &kept);
+        let mut used = 0;
+        for asset in self.assets.values_mut() {
+            asset.first_instance = used;
+            used += asset.instance_count;
+        }
+        self.instance_slots.reset(used);
     }
 
-    fn set_color(&mut self, instance: usize, color: [f32; 3]) {
-        self.colors.set(instance, color);
+    fn set_transform(&mut self, id: u64, transform: geometry::RealTwist) {
+        let slot = self.slot(id);
+        self.transforms.set(slot, transform);
     }
 
-    fn set_visible(&mut self, instance: usize, visible: bool) {
-        self.visible[instance] = visible;
+    fn set_color(&mut self, id: u64, color: [f32; 3]) {
+        let slot = self.slot(id);
+        self.colors.set(slot, color);
     }
 
-    fn set_texture(&mut self, instance: usize, texture: Option<usize>) {
+    fn set_visible(&mut self, id: u64, visible: bool) {
+        let slot = self.slot(id);
+        self.visible[slot] = visible;
+    }
+
+    fn set_texture(&mut self, id: u64, texture: Option<usize>) {
+        let slot = self.slot(id);
         let texture = texture.unwrap_or(0);
         assert!(
             texture < self.texture_bind_groups.len(),
             "unknown texture {texture}"
         );
-        self.textures[instance] = texture;
+        self.textures[slot] = texture;
     }
 
     fn draw_runs(&self, asset: &Asset) -> Vec<(Range<u32>, usize)> {
-        let instances =
-            asset.first_instance as usize..(asset.first_instance + asset.instance_count) as usize;
         draw_runs(
-            &self.visible[instances.clone()],
-            &self.textures[instances],
+            &self.visible[asset.slots()],
+            &self.textures[asset.slots()],
             asset.first_instance,
         )
     }
@@ -567,8 +723,10 @@ impl Assets {
         self.colors.flush(queue);
     }
 
-    fn reserve_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, additional: usize) {
-        let required = self.vertex_count + additional;
+    /// Grows the vertex buffer to hold everything taken, keeping the first
+    /// `used` vertices.
+    fn reserve_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, used: u32) {
+        let required = self.vertex_ranges.end() as usize;
         if required <= self.vertex_capacity {
             return;
         }
@@ -577,7 +735,7 @@ impl Assets {
             new_capacity *= 2;
         }
         let new_buffer = create_asset_vertex_buffer(device, new_capacity);
-        if self.vertex_count > 0 {
+        if used > 0 {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Asset Vertex Buffer Grow Encoder"),
             });
@@ -586,7 +744,7 @@ impl Assets {
                 0,
                 &new_buffer,
                 0,
-                self.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                used as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
             );
             queue.submit(Some(encoder.finish()));
         }
@@ -651,6 +809,17 @@ impl WgpuAccelerated {
     /// since.
     pub fn has_line_strip(&self, line_id: u64) -> bool {
         self.lines.contains(line_id)
+    }
+
+    /// Whether `instance_id` was returned by `upload_asset` and its asset not
+    /// removed since.
+    pub fn has_asset_instance(&self, instance_id: u64) -> bool {
+        self.assets.find(instance_id).is_some()
+    }
+
+    /// Instances of all assets, removed ones not counted.
+    pub fn asset_instance_count(&self) -> u64 {
+        u64::from(self.assets.instance_slots.taken())
     }
 
     /// Hides or shows the voxel geometry. It is kept while hidden, and
@@ -1159,7 +1328,7 @@ impl WgpuAccelerated {
             render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
             render_pass.set_vertex_buffer(1, self.assets.transforms.buffer.slice(..));
             render_pass.set_vertex_buffer(2, self.assets.colors.buffer.slice(..));
-            for asset in &self.assets.assets {
+            for asset in self.assets.assets.values() {
                 for (instances, texture) in self.assets.draw_runs(asset) {
                     render_pass.set_bind_group(1, &self.assets.texture_bind_groups[texture], &[]);
                     render_pass.draw(
@@ -1470,12 +1639,38 @@ impl Renderer for WgpuAccelerated {
         instances: usize,
     ) -> Vec<Self::AssetInstanceId> {
         let vertices = asset_vertices(&description);
-        let first_instance =
+        let first_id =
             self.assets
-                .upload(&self.state.device, &self.state.queue, &vertices, instances)
-                as u64;
+                .upload(&self.state.device, &self.state.queue, &vertices, instances);
         self.submit_writes();
-        (first_instance..first_instance + instances as u64).collect()
+        (first_id..first_id + instances as u64).collect()
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such instance.
+    fn remove_asset(&mut self, instance_id: Self::AssetInstanceId) {
+        self.assets
+            .remove(&self.state.device, &self.state.queue, instance_id);
+        self.submit_writes();
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such instance, and as `upload_asset` does.
+    fn update_asset(
+        &mut self,
+        instance_id: Self::AssetInstanceId,
+        description: Self::AssetDescription,
+    ) {
+        let vertices = asset_vertices(&description);
+        self.assets.update(
+            &self.state.device,
+            &self.state.queue,
+            instance_id,
+            &vertices,
+        );
+        self.submit_writes();
     }
 
     /// # Panics
@@ -1486,21 +1681,21 @@ impl Renderer for WgpuAccelerated {
         instance_id: Self::AssetInstanceId,
         transform: Self::AssetTransform,
     ) {
-        self.assets.set_transform(instance_id as usize, transform);
+        self.assets.set_transform(instance_id, transform);
     }
 
     /// # Panics
     ///
     /// When there is no such instance.
     fn set_asset_visibility(&mut self, instance_id: Self::AssetInstanceId, visible: bool) {
-        self.assets.set_visible(instance_id as usize, visible);
+        self.assets.set_visible(instance_id, visible);
     }
 
     /// # Panics
     ///
     /// When there is no such instance.
     fn set_asset_color(&mut self, instance_id: Self::AssetInstanceId, color: [f32; 3]) {
-        self.assets.set_color(instance_id as usize, color);
+        self.assets.set_color(instance_id, color);
     }
 
     /// # Panics
@@ -1522,7 +1717,7 @@ impl Renderer for WgpuAccelerated {
         instance_id: Self::AssetInstanceId,
         texture: Option<Self::TextureId>,
     ) {
-        self.assets.set_texture(instance_id as usize, texture);
+        self.assets.set_texture(instance_id, texture);
     }
 
     /// # Panics
@@ -2283,6 +2478,219 @@ mod tests {
             grown < staged / 10,
             "{CALLS} resizes without a frame left {grown} bytes behind of the {staged} they wrote"
         );
+    }
+
+    /// A live marker is a new asset every time: uploading and removing one over
+    /// and over, without a frame, neither stages nor allocates for good.
+    #[test]
+    fn asset_churn_does_not_grow_gpu_memory() {
+        use super::{AssetVertex, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const TRIANGLES: usize = 10_000;
+        const CYCLES: usize = 1000;
+        const ASSET_BYTES: isize = (TRIANGLES * 3 * std::mem::size_of::<AssetVertex>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let start = buffer_memory();
+        assert!(start > 0, "wgpu counts no buffer memory");
+        for _ in 0..CYCLES {
+            let ids = renderer.upload_asset(flat_mesh(TRIANGLES), 1);
+            renderer.remove_asset(ids[0]);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= ASSET_BYTES,
+            "{CYCLES} uploads and removals of {ASSET_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Replacing the geometry is an upload path of its own.
+    #[test]
+    fn asset_updates_without_frames_do_not_pile_up() {
+        use super::{AssetVertex, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const TRIANGLES: usize = 10_000;
+        const UPDATES: usize = 1000;
+        const ASSET_BYTES: isize = (TRIANGLES * 3 * std::mem::size_of::<AssetVertex>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let ids = renderer.upload_asset(flat_mesh(TRIANGLES), 1);
+        let start = buffer_memory();
+        assert!(start > 0, "wgpu counts no buffer memory");
+        for version in 0..UPDATES {
+            renderer.update_asset(ids[0], flat_mesh(TRIANGLES - version % 100));
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= ASSET_BYTES,
+            "{UPDATES} updates of {ASSET_BYTES} bytes without a frame moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Assets of different sizes, removed and replaced out of order, leave
+    /// holes. Closing them moves the others, which have to look as before, and
+    /// keeps the room taken within twice what is in use.
+    #[test]
+    fn assets_survive_the_others_being_removed() {
+        use super::{INITIAL_ASSET_VERTEX_CAPACITY, WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            geometry::{RealTwist, Vector3D},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 32;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; (size * size * 4) as usize];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            output
+        };
+        let at = |x: f32| {
+            let mut transform = RealTwist::identity();
+            transform.linear = Vector3D { x, y: 0.0, z: 0.0 };
+            transform
+        };
+
+        // A mesh without triangles is moved along with the others
+        let empty = renderer.upload_asset(flat_mesh(0), 1);
+        // A big asset with many instances in front of the two that stay
+        let removed = renderer.upload_asset(flat_mesh(3000), 10);
+        for &id in &removed {
+            renderer.set_asset_visibility(id, false);
+        }
+        let green = renderer.upload_asset(flat_mesh(2), 2);
+        renderer.set_asset_color(green[1], [0.0, 1.0, 0.0]);
+        renderer.set_asset_transform(green[1], at(-0.8));
+        renderer.set_asset_visibility(green[0], false);
+        let red = renderer.upload_asset(flat_mesh(1), 1);
+        renderer.set_asset_color(red[0], [1.0, 0.0, 0.0]);
+        renderer.set_asset_transform(red[0], at(0.8));
+        let before = frame(&mut renderer);
+        let has = |frame: &[u8], bgr: [bool; 3]| {
+            frame
+                .chunks(4)
+                .any(|pixel| (0..3).all(|k| (pixel[k] > 0) == bgr[k]))
+        };
+        assert!(has(&before, [false, true, false]), "no green");
+        assert!(has(&before, [false, false, true]), "no red");
+
+        renderer.remove_asset(removed[3]);
+        assert_eq!(renderer.assets.vertex_ranges.end(), 9);
+        assert_eq!(renderer.assets.instance_slots.end(), 4);
+        assert_eq!(renderer.asset_instance_count(), 4);
+        assert_eq!(frame(&mut renderer), before);
+
+        // Growing past the initial buffer moves what is in it
+        let big = renderer.upload_asset(flat_mesh(3), 1);
+        renderer.set_asset_visibility(big[0], false);
+        renderer.update_asset(big[0], flat_mesh(INITIAL_ASSET_VERTEX_CAPACITY / 3 + 1));
+        assert_eq!(frame(&mut renderer), before);
+        renderer.remove_asset(big[0]);
+
+        // Uploads, updates and removals out of order stay within bounds
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+        let start = buffer_memory();
+        let mut live = Vec::new();
+        for cycle in 0..500 {
+            let ids = renderer.upload_asset(flat_mesh(1 + cycle * 7 % 90), 1 + cycle % 4);
+            for &id in &ids {
+                renderer.set_asset_visibility(id, false);
+            }
+            live.push((ids[0], 1 + cycle * 7 % 90, 1 + cycle % 4));
+            if cycle % 3 == 0 {
+                let k = cycle * 5 % live.len();
+                live[k].1 = 1 + cycle * 11 % 150;
+                renderer.update_asset(live[k].0, flat_mesh(live[k].1));
+            }
+            if live.len() > 8 {
+                renderer.remove_asset(live.remove(cycle * 13 % live.len()).0);
+            }
+            let vertices = 9 + live.iter().map(|asset| asset.1 * 3).sum::<usize>();
+            let instances = 4 + live.iter().map(|asset| asset.2).sum::<usize>();
+            let ranges = &renderer.assets.vertex_ranges;
+            let slots = &renderer.assets.instance_slots;
+            assert!(ranges.end() as usize <= 2 * vertices, "cycle {cycle}");
+            assert!(slots.end() as usize <= 2 * instances, "cycle {cycle}");
+        }
+        // The buffers that closing the holes replaced are gone
+        let drift = buffer_memory() - start;
+        assert!(drift.abs() < 1 << 20, "{drift} bytes");
+        assert_eq!(frame(&mut renderer), before);
+        renderer.remove_asset(empty[0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset instance 0 does not exist")]
+    fn removed_instances_can_not_be_changed() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let ids = renderer.upload_asset(flat_mesh(1), 1);
+        renderer.remove_asset(ids[0]);
+        renderer.upload_asset(flat_mesh(1), 1);
+        renderer.set_asset_color(ids[0], [1.0, 0.0, 0.0]);
+    }
+
+    /// `triangles` times the same small triangle facing +Z at the origin.
+    fn flat_mesh(triangles: usize) -> crate::mesh::Mesh {
+        let triangle = crate::geometry::RealTriangle {
+            v0: [-0.3, -0.3, 0.0],
+            v1: [0.3, -0.3, 0.0],
+            v2: [0.0, 0.3, 0.0],
+        };
+        crate::mesh::Mesh {
+            triangles: vec![triangle; triangles],
+            uvs: None,
+        }
     }
 
     #[test]

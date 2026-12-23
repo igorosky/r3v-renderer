@@ -47,6 +47,7 @@ flowchart LR
   height (hypsometric, continuous or in bands).
 - **Robots and meshes.** URDF robots posed from joint values, STL and OBJ
   meshes, box, cylinder, sphere and capsule primitives, colors and textures.
+  Meshes can be replaced or removed, their GPU memory is used again.
 - **Grids.** Line grids in the world or attached to a robot link.
 - **Line strips.** Paths and outlines as polylines with a color per point and a
   width in pixels, depth tested or drawn over everything.

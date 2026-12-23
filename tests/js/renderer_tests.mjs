@@ -1073,6 +1073,63 @@ async function renderer_upload_checks_arguments() {
     check(same(renderer.upload_asset(mesh, 1), [0]));
 }
 
+async function renderer_rejects_removed_instances() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const ids = renderer.upload_asset(mesh, 2);
+    const camera = new rr.OrbitCamera();
+    check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+
+    // Removing one instance removes its asset, with all of them
+    renderer.remove_asset(ids[1]);
+    check(!lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+    for (const id of ids) {
+        const gone = `instance ${id}`;
+        await throws(() => renderer.set_asset_transform(id, IDENTITY), RangeError, gone);
+        await throws(() => renderer.set_asset_color(id, [1, 0, 0]), RangeError, gone);
+        await throws(() => renderer.set_asset_visibility(id, true), RangeError, gone);
+        await throws(() => renderer.remove_asset(id), RangeError, gone);
+        await throws(() => renderer.update_asset(id, mesh), RangeError, gone);
+    }
+
+    // Ids are not reused, the new asset is left alone by the old ones
+    check(same(renderer.upload_asset(mesh, 2), [2, 3]));
+    await throws(() => renderer.set_asset_visibility(0, false), RangeError, "instance 0");
+    await throws(() => renderer.remove_asset(1), RangeError, "instance 1");
+    check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+}
+
+async function renderer_update_asset_checks_arguments() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const camera = new rr.OrbitCamera();
+    await throws(() => renderer.update_asset(0, mesh), RangeError, "instance 0");
+    const [instance] = renderer.upload_asset(mesh, 1);
+    const before = [...await renderNow(renderer, camera, w, h)];
+
+    await throws(() => renderer.update_asset(instance + 1, mesh), RangeError, "instance 1");
+    await throws(() => renderer.remove_asset(instance + 1), RangeError, "instance 1");
+    for (const id of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_asset(id, mesh), RangeError, "instance_id");
+        await throws(() => renderer.remove_asset(id), RangeError, "instance_id");
+    }
+    for (const id of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_asset(id, mesh), TypeError, "instance_id");
+        await throws(() => renderer.remove_asset(id), TypeError, "instance_id");
+    }
+    await throws(() => renderer.update_asset(instance, [FRONT_TRIANGLE]), Error);
+    await throws(() => renderer.update_asset(instance), Error);
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // A mesh without triangles draws nothing, the instance stays
+    renderer.update_asset(instance, new rr.Mesh([]));
+    check(!lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+    renderer.update_asset(instance, mesh);
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+}
+
 async function renderer_resize_restarts_readback() {
     const renderer = await makeRenderer(32, 32);
     renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
@@ -1109,6 +1166,8 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.set_geometry_layer_color(1, null),
         () => renderer.upload_asset(mesh, 1),
         () => renderer.set_asset_visibility(0, false),
+        () => renderer.remove_asset(0),
+        () => renderer.update_asset(0, mesh),
         () => renderer.create_grid({}),
         () => renderer.create_line_strip(acrossTheFrame()),
         () => renderer.update_line_strip(0, acrossTheFrame()),
@@ -1693,6 +1752,8 @@ const TEST_CASES = [
     renderer_colors_assets,
     renderer_rejects_unknown_instances,
     renderer_upload_checks_arguments,
+    renderer_rejects_removed_instances,
+    renderer_update_asset_checks_arguments,
     renderer_resize_restarts_readback,
     renderer_is_busy_while_rendering,
     renderer_survives_a_detached_out,

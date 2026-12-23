@@ -525,7 +525,8 @@ impl JsWgpuRenderer {
 
     /// `Renderer::upload_asset`: uploads a copy of `mesh` with `instances`
     /// instances and returns their ids. Instances start visible, with the
-    /// identity transform. Ids count up from 0 over all uploads.
+    /// identity transform. Ids count up from 0 over all uploads and are never
+    /// reused.
     #[wasm_bindgen(unchecked_return_type = "number[]")]
     pub fn upload_asset(
         &self,
@@ -540,8 +541,32 @@ impl JsWgpuRenderer {
             .collect())
     }
 
+    /// `Renderer::remove_asset`: removes the asset `instance_id` belongs to,
+    /// with all its instances. `RangeError` for an id that was never returned
+    /// by `upload_asset` or whose asset was removed.
+    pub fn remove_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_asset(instance_id)?))
+    }
+
+    /// `Renderer::update_asset`: replaces the geometry of the asset
+    /// `instance_id` belongs to with a copy of `mesh`. Instance ids,
+    /// transforms, colors and visibility stay. `RangeError` for an id that was
+    /// never returned by `upload_asset` or whose asset was removed.
+    pub fn update_asset(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        mesh: &JsMesh,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.update_asset(instance_id, mesh.0.clone())?))
+    }
+
     /// `Renderer::set_asset_transform`. `RangeError` for an id that was never
-    /// returned by `upload_asset`.
+    /// returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_transform(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
@@ -553,7 +578,7 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::set_asset_visibility`. `RangeError` for an id that was never
-    /// returned by `upload_asset`.
+    /// returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_visibility(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
