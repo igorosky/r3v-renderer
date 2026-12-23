@@ -4,9 +4,12 @@
 // buffers on the same points, one point apart.
 //
 // Consecutive segments overlap, many times over where the points are less than
-// a line width apart. A transparent strip still has to blend once per pixel, so
-// its fragments work out which pixels are the segment's, and leave out those
-// the segment before drew already.
+// a line width apart. A transparent strip should blend once per pixel, so its
+// fragments work out which pixels are the segment's, and leave out those the
+// segment before covers. Only that one segment is looked at: this blends once
+// along a smooth path, but not where a strip crosses itself or turns back, nor
+// along noisy points less than about a pixel apart, which turn blotchy and
+// nearly opaque.
 
 struct CameraUniform {
     view_proj: mat4x4<f32>,

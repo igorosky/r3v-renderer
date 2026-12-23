@@ -2177,6 +2177,17 @@ async function renderer_opacity_arguments_are_checked() {
     await throws(() => renderer.set_asset_opacity(asset, 0.5), RangeError, `instance ${asset}`);
 }
 
+async function renderer_refuses_counts_no_buffer_holds() {
+    const renderer = await makeRenderer(32, 32);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    // Buffers of tens of GB of instances
+    for (const count of [2 ** 30, 2 ** 31, 2 ** 32 - 1]) {
+        await throws(() => renderer.upload_asset(mesh, count), RangeError, "do not fit");
+    }
+    // Nothing was taken and the module works on
+    check(same([...renderer.upload_asset(mesh, 2)], [0, 1]));
+}
+
 async function renderer_destroys_replaced_transparent_buffers() {
     const [w, h] = [64, 64];
     const renderer = await makeRenderer(w, h);
@@ -2294,6 +2305,7 @@ const TEST_CASES = [
     renderer_destroys_replaced_marker_buffers,
     renderer_opacity_blends,
     renderer_opacity_arguments_are_checked,
+    renderer_refuses_counts_no_buffer_holds,
     renderer_destroys_replaced_transparent_buffers,
 ];
 

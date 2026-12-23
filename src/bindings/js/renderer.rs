@@ -612,7 +612,8 @@ impl JsWgpuRenderer {
     /// `Renderer::upload_asset`: uploads a copy of `mesh` with `instances`
     /// instances and returns their ids. Instances start visible, with the
     /// identity transform. Ids count up from 0 over all uploads and are never
-    /// reused.
+    /// reused. `RangeError` for more triangles or instances than fit into the
+    /// largest buffer of the GPU.
     #[wasm_bindgen(unchecked_return_type = "number[]")]
     pub fn upload_asset(
         &self,
@@ -641,7 +642,8 @@ impl JsWgpuRenderer {
     /// `Renderer::update_asset`: replaces the geometry of the asset
     /// `instance_id` belongs to with a copy of `mesh`. Instance ids,
     /// transforms, colors, opacity and visibility stay. `RangeError` for an id that was
-    /// never returned by `upload_asset` or whose asset was removed.
+    /// never returned by `upload_asset` or whose asset was removed, and for a
+    /// mesh that does not fit into the largest buffer of the GPU.
     pub fn update_asset(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,

@@ -67,6 +67,31 @@ pub fn depth_state(transparent: bool) -> Option<wgpu::DepthStencilState> {
     })
 }
 
+/// How many elements of `stride` bytes a buffer of at most `max_bytes` holds.
+pub fn buffer_room(max_bytes: u64, stride: u64) -> usize {
+    usize::try_from(max_bytes / stride).unwrap_or(usize::MAX)
+}
+
+/// `capacity` doubled until `required` fit, but no more than the `room` there
+/// is for a buffer. Never less than `required`: what does not fit is left to
+/// fail where the buffer is made.
+pub fn grown_capacity(mut capacity: usize, required: usize, room: usize) -> usize {
+    while capacity < required {
+        capacity = capacity.saturating_mul(2);
+    }
+    capacity.min(room).max(required)
+}
+
+#[test]
+fn buffers_grow_no_further_than_there_is_room() {
+    assert_eq!(grown_capacity(4, 3, 100), 4);
+    assert_eq!(grown_capacity(4, 9, 100), 16);
+    assert_eq!(grown_capacity(64, 65, 100), 100);
+    assert_eq!(grown_capacity(64, 100, 100), 100);
+    // What does not fit is left to fail where the buffer is made
+    assert_eq!(grown_capacity(64, 101, 100), 101);
+}
+
 pub fn create_draw_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vertex Arena Draw Buffer"),

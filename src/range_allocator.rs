@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 /// Which slots of a buffer are taken. It only does the bookkeeping: the owner
 /// holds the buffer and makes it at least `end()` slots large.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct RangeAllocator {
     /// Start to length of the free ranges below `end`. None touches another
     /// one or `end`.
@@ -58,6 +58,27 @@ impl RangeAllocator {
         } else {
             self.free.insert(start, len);
             self.free_slots += len;
+        }
+    }
+
+    /// What `end` would be after releasing `released`, a start and a length,
+    /// and then allocating `len` slots. Nothing is changed. It does not wrap
+    /// around where they would not fit in u32.
+    #[cfg(any(
+        test,
+        feature = "c",
+        feature = "cpp",
+        feature = "python",
+        feature = "js"
+    ))]
+    pub(crate) fn end_after(&self, released: (u32, u32), len: u32) -> u64 {
+        let mut ranges = self.clone();
+        ranges.release(released.0, released.1);
+        let end = u64::from(ranges.end);
+        if len == 0 || ranges.free.values().any(|&free| free >= len) {
+            end
+        } else {
+            end + u64::from(len)
         }
     }
 
@@ -147,5 +168,19 @@ mod tests {
         assert!(!ranges.is_fragmented());
         assert_eq!(ranges.end(), 2);
         assert_eq!(ranges.allocate(1), 2);
+    }
+
+    #[test]
+    fn end_after_foresees_a_release_and_an_allocation() {
+        let mut ranges = RangeAllocator::default();
+        ranges.allocate(4);
+        ranges.allocate(2);
+        ranges.release(0, 4);
+        assert_eq!(ranges.end_after((0, 0), 4), 6);
+        assert_eq!(ranges.end_after((0, 0), 5), 11);
+        assert_eq!(ranges.end_after((4, 2), 7), 7);
+        assert_eq!(ranges.end_after((0, 0), u32::MAX), 6 + u64::from(u32::MAX));
+        // Nothing was changed
+        assert_eq!((ranges.taken(), ranges.end()), (2, 6));
     }
 }

@@ -117,6 +117,10 @@ Differences from the other languages:
   was removed or never returned by `upload_asset` is a `RangeError` (nothing is
   changed), here and in `set_asset_transform`, `set_asset_visibility`,
   `set_asset_color` and `set_asset_opacity`.
+- Meshes or instances that do not fit into the largest buffer of the GPU (see the
+  [guide](guide.md#removing-and-updating)) are refused and nothing is changed:
+  `upload_asset` in every binding and `update_asset` report them as they report
+  any invalid argument.
 - Line strips (see the [guide](guide.md#lines)) are JavaScript and Rust only so
   far: `create_line_strip(description)` returns an id,
   `update_line_strip(id, description)` and `remove_line_strip(id)`. The

@@ -42,8 +42,11 @@ pub struct LineDescription {
     /// everything transparent.
     pub depth_test: bool,
     /// How much the strip covers what is behind it: 1 is opaque, 0 draws
-    /// nothing. Below 1 it is blended, once wherever consecutive segments
-    /// overlap.
+    /// nothing. Below 1 it is blended. A pixel is left out only when the
+    /// segment directly before the one drawing it covers it too: a smooth path
+    /// blends once, also with close points, but where a strip crosses itself or
+    /// turns back it blends again, and one of noisy points less than about a
+    /// pixel apart turns blotchy and nearly opaque.
     pub opacity: f32,
 }
 

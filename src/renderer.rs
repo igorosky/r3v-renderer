@@ -286,9 +286,8 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
     /// Sets the instances in `slots` to `value`, making room for them.
     fn fill(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slots: Range<usize>, value: T) {
         if slots.end > self.capacity {
-            while self.capacity < slots.end {
-                self.capacity *= 2;
-            }
+            let room = buffer_room(device.limits().max_buffer_size, Self::STRIDE);
+            self.capacity = grown_capacity(self.capacity, slots.end, room);
             let new_buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
             replace_buffer(queue, &mut self.buffer, new_buffer);
         }
@@ -494,13 +493,61 @@ fn create_instance_buffer<T>(
 ) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (capacity * std::mem::size_of::<T>()) as wgpu::BufferAddress,
+        size: capacity as wgpu::BufferAddress * std::mem::size_of::<T>() as wgpu::BufferAddress,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
 
+/// What more meshes or instances do not fit into.
+#[cfg(any(
+    test,
+    feature = "c",
+    feature = "cpp",
+    feature = "python",
+    feature = "js"
+))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum NoRoom {
+    Vertices,
+    Instances,
+}
+
 impl Assets {
+    #[cfg(any(
+        test,
+        feature = "c",
+        feature = "cpp",
+        feature = "python",
+        feature = "js"
+    ))]
+    fn check_room(
+        &self,
+        replaced: Option<u64>,
+        vertices: u64,
+        instances: u64,
+        max_bytes: u64,
+    ) -> Result<(), NoRoom> {
+        let fits = |ranges: &RangeAllocator, released, more: u64, stride| {
+            // Offsets are kept in u32
+            let room = buffer_room(max_bytes, stride).min(u32::MAX as usize);
+            u32::try_from(more).is_ok_and(|more| ranges.end_after(released, more) <= room as u64)
+        };
+        let released = replaced.map_or((0, 0), |id| {
+            let (_, asset) = self.expect(id);
+            (asset.vertex_offset, asset.vertex_count)
+        });
+        if !fits(&self.vertex_ranges, released, vertices, ASSET_VERTEX_STRIDE) {
+            return Err(NoRoom::Vertices);
+        }
+        // The widest of the instance buffers
+        let stride = InstanceData::<geometry::RealTwist>::STRIDE;
+        if !fits(&self.instance_slots, (0, 0), instances, stride) {
+            return Err(NoRoom::Instances);
+        }
+        Ok(())
+    }
+
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
         let mut assets = Self {
             vertex_buffer: create_asset_vertex_buffer(device, INITIAL_ASSET_VERTEX_CAPACITY),
@@ -816,10 +863,8 @@ impl Assets {
         if required <= self.vertex_capacity {
             return;
         }
-        let mut new_capacity = self.vertex_capacity;
-        while new_capacity < required {
-            new_capacity *= 2;
-        }
+        let room = buffer_room(device.limits().max_buffer_size, ASSET_VERTEX_STRIDE);
+        let new_capacity = grown_capacity(self.vertex_capacity, required, room);
         let new_buffer = create_asset_vertex_buffer(device, new_capacity);
         if used > 0 {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -928,6 +973,26 @@ impl WgpuAccelerated {
     /// Instances of all assets, removed ones not counted.
     pub fn asset_instance_count(&self) -> u64 {
         u64::from(self.assets.instance_slots.taken())
+    }
+
+    #[cfg(all(test, any(feature = "c", feature = "cpp", feature = "python")))]
+    pub(crate) fn max_buffer_size(&self) -> u64 {
+        self.state.device.limits().max_buffer_size
+    }
+
+    /// Whether `vertices` more vertices, in place of those of the asset of
+    /// `replaced`, and `instances` more instances fit into the largest buffer
+    /// of the device.
+    #[cfg(any(feature = "c", feature = "cpp", feature = "python", feature = "js"))]
+    pub(crate) fn check_asset_room(
+        &self,
+        replaced: Option<u64>,
+        vertices: u64,
+        instances: u64,
+    ) -> Result<(), NoRoom> {
+        let max_bytes = self.state.device.limits().max_buffer_size;
+        self.assets
+            .check_room(replaced, vertices, instances, max_bytes)
     }
 
     /// Hides or shows the voxel geometry. It is kept while hidden, and
@@ -1188,7 +1253,7 @@ impl WgpuAccelerated {
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
         let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
         let markers = markers::MarkerBatch::new(&device, &camera_bind_group_layout, color_format);
-        let transparent = TransparentPass::new();
+        let transparent = TransparentPass::new(device.limits().max_buffer_size);
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Asset Pipeline Layout"),
@@ -1403,13 +1468,13 @@ impl WgpuAccelerated {
             self.layers_shown(|opacity| opacity >= 1.0),
         );
         self.transparent.begin(camera_state.position.into());
-        for (layer, vertices, center) in self
-            .vertex_arena
-            .chunks_in_view(frustum.as_ref(), self.layers_shown(is_transparent))
+        let layers = self.layers_shown(is_transparent);
+        for &(layer, ref vertices, center) in
+            self.vertex_arena.chunks_in_view(frustum.as_ref(), layers)
         {
             self.drawn_chunks += 1;
             if self.environment_visible {
-                self.transparent.add_chunk(center, layer, vertices);
+                self.transparent.add_chunk(center, layer, vertices.clone());
             }
         }
         self.assets.add_transparent(&mut self.transparent);
@@ -1512,6 +1577,8 @@ impl WgpuAccelerated {
     fn encode_transparent(&self, render_pass: &mut wgpu::RenderPass<'_>) {
         let camera = &self.state.camera_bind_group;
         let mut last = None;
+        // The layer whose style is bound, among neighboring chunks
+        let mut bound_layer = None;
         for draw in self.transparent.draws() {
             // What the draws of a kind share is set for the first of them
             let kind = std::mem::discriminant(draw);
@@ -1524,12 +1591,15 @@ impl WgpuAccelerated {
                         render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
                         render_pass
                             .set_vertex_buffer(0, self.vertex_arena.vertex_buffer().slice(..));
+                        bound_layer = None;
                     }
-                    render_pass.set_bind_group(
-                        2,
-                        &self.state.layer_style_bind_group,
-                        &[*layer * LAYER_STYLE_STRIDE as u32],
-                    );
+                    if bound_layer.replace(*layer) != Some(*layer) {
+                        render_pass.set_bind_group(
+                            2,
+                            &self.state.layer_style_bind_group,
+                            &[*layer * LAYER_STYLE_STRIDE as u32],
+                        );
+                    }
                     render_pass.draw(vertices.clone(), 0..1);
                 }
                 TransparentDraw::Assets {
@@ -2060,6 +2130,51 @@ impl Renderer for WgpuAccelerated {
 #[cfg(test)]
 mod tests {
     use super::{draw_runs, surface_format};
+
+    #[test]
+    fn meshes_and_instances_have_to_fit_the_largest_buffer() {
+        use super::{ASSET_VERTEX_STRIDE, AssetVertex, Assets, NoRoom};
+        use crate::wgpu_utils::test_support::TestGpu;
+
+        let gpu = TestGpu::new();
+        let mut assets = Assets::new(&gpu.device, &gpu.queue);
+        let vertices = |count| vec![<AssetVertex as bytemuck::Zeroable>::zeroed(); count];
+        // Room for 100 vertices, or 114 instances of 28 bytes
+        let limit = 100 * ASSET_VERTEX_STRIDE;
+        assert_eq!(assets.check_room(None, 100, 114, limit), Ok(()));
+        assert_eq!(
+            assets.check_room(None, 101, 1, limit),
+            Err(NoRoom::Vertices)
+        );
+        assert_eq!(
+            assets.check_room(None, 1, 115, limit),
+            Err(NoRoom::Instances)
+        );
+        assert_eq!(
+            assets.check_room(None, u64::MAX, 1, limit),
+            Err(NoRoom::Vertices)
+        );
+        assert_eq!(
+            assets.check_room(None, 1, u64::MAX, limit),
+            Err(NoRoom::Instances)
+        );
+
+        let first = assets.upload(&gpu.device, &gpu.queue, &vertices(30), 10);
+        let second = assets.upload(&gpu.device, &gpu.queue, &vertices(60), 100);
+        assert_eq!(assets.check_room(None, 10, 4, limit), Ok(()));
+        assert_eq!(assets.check_room(None, 11, 1, limit), Err(NoRoom::Vertices));
+        assert_eq!(assets.check_room(None, 1, 5, limit), Err(NoRoom::Instances));
+        // A replaced mesh gives its room back first
+        assert_eq!(assets.check_room(Some(second), 70, 0, limit), Ok(()));
+        assert_eq!(
+            assets.check_room(Some(second), 71, 0, limit),
+            Err(NoRoom::Vertices)
+        );
+        // The room of a removed one is used again, in one piece
+        assets.remove(&gpu.device, &gpu.queue, first);
+        assert_eq!(assets.check_room(None, 30, 10, limit), Ok(()));
+        assert_eq!(assets.check_room(None, 31, 1, limit), Err(NoRoom::Vertices));
+    }
 
     #[test]
     fn surfaces_take_rgba_before_bgra() {

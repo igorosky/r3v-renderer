@@ -233,6 +233,12 @@ renderer.remove_asset(ids[0]);            // the asset goes, ids[1] with it
 - The GPU memory of removed and replaced meshes and instances is used again, so
   a marker or a robot model that is replaced over and over does not grow it.
   The buffers do not shrink.
+- All meshes share one vertex buffer (32 bytes per vertex, three per triangle)
+  and all instances one buffer per property (28 bytes per instance for the
+  transforms, the widest), none larger than the largest buffer of the GPU
+  (`max_buffer_size`). What does not fit panics in Rust. In JavaScript
+  `upload_asset` and `update_asset` throw a `RangeError` and change nothing, the
+  other bindings report an invalid argument for `upload_asset`.
 - Textures from `upload_texture` are not freed by removing assets.
 - An upload with 0 instances keeps nothing, there would be no id to remove the
   mesh with.
@@ -412,17 +418,27 @@ What is sorted, all in one list, and by which distance:
   pass through each other may blend in the wrong order, but nothing disappears.
 - The triangles of one mesh or chunk are not sorted. Surfaces of it that lie one
   behind the other all show, the order in which they blend depends on the mesh.
-- Consecutive segments of a strip blend once where they overlap, however close
-  the points are. Where a strip crosses itself it is less transparent.
+- A strip leaves a pixel out only when the segment directly before the one
+  drawing it covers it too. So it blends once along a smooth path, also with
+  points much closer than the line width. It blends again where the segments
+  over a pixel are not next to each other in the strip: where the strip crosses
+  itself or turns back, and along noisy points less than about a pixel apart,
+  whose segments point every which way. Such a strip turns blotchy and nearly
+  opaque: thin its points out before giving them to the renderer.
 - Up to `renderer::MAX_TRANSPARENT_INSTANCES` (65536) things are sorted for a
   frame. Above this, the farthest are drawn unsorted before the nearest 65536. When
   the transparent markers alone are more than that, they are sorted set by set,
   by the center of the box around each set, and the markers of a set are drawn in
   the order they were given.
-- Sorting and uploading the transparent instances is done again for every frame:
-  a few milliseconds of CPU time at the limit, and nothing without them.
-  Instances of one mesh and texture, and markers of one shape, share a draw call
-  when nothing else lies between them. Opaque things cost what they did before.
+- Sorting and uploading the transparent instances is done again for every frame,
+  and nothing without them. The sort takes about 5 ms of CPU time for 65536
+  things, measured natively in a release build without the upload, not in
+  WebAssembly. Instances of one mesh and texture, and markers of one shape, share
+  a draw call when nothing else lies between them. Opaque things cost what they
+  did before.
+- The buffers of the transparent instances keep the size of the largest frame so
+  far. When the instances of a frame do not fit into the largest buffer of the
+  GPU, the farthest are not drawn.
 
 ## Camera
 

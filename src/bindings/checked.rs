@@ -10,7 +10,7 @@ use crate::{
     },
     grid::{GridDescription, MAX_GRID_LINES, line_count},
     mesh::Mesh,
-    renderer::{TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration},
+    renderer::{NoRoom, TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration},
     tesselator::{CpuTesselator, CpuTesselatorConfiguration, CpuTesselatorContext, SUBCHUNK_SIZE},
 };
 
@@ -436,17 +436,30 @@ impl CheckedRenderer {
                 "{instances} more instances do not fit next to the {count} there are"
             )));
         }
-        Self::check_mesh(mesh)
+        self.check_mesh(mesh, None, instances)
     }
 
-    fn check_mesh(mesh: &Mesh) -> Result<()> {
-        if mesh.triangles.len() > (u32::MAX / 3) as usize {
+    /// Checks that `mesh`, in place of that of the asset of `replaced`, and
+    /// `instances` more instances fit, on the GPU too.
+    fn check_mesh(&self, mesh: &Mesh, replaced: Option<u64>, instances: u64) -> Result<()> {
+        let triangles = mesh.triangles.len();
+        if triangles > (u32::MAX / 3) as usize {
             return Err(Error::invalid_argument(format!(
-                "mesh has {} triangles, too many for one asset",
-                mesh.triangles.len()
+                "mesh has {triangles} triangles, too many for one asset"
             )));
         }
-        Ok(())
+        self.renderer
+            .check_asset_room(replaced, 3 * triangles as u64, instances)
+            .map_err(|full| match full {
+                NoRoom::Vertices => Error::invalid_argument(format!(
+                    "mesh has {triangles} triangles, too many for the largest buffer of the \
+                     GPU next to the meshes there are"
+                )),
+                NoRoom::Instances => Error::invalid_argument(format!(
+                    "{instances} more instances do not fit next to the {} there are",
+                    self.renderer.asset_instance_count()
+                )),
+            })
     }
 
     pub(crate) fn upload_asset(&mut self, mesh: Mesh, instances: u64) -> Result<Vec<u64>> {
@@ -475,7 +488,7 @@ impl CheckedRenderer {
     #[cfg(feature = "js")]
     pub(crate) fn update_asset(&mut self, instance_id: u64, mesh: Mesh) -> Result<()> {
         self.check_instance(instance_id)?;
-        Self::check_mesh(&mesh)?;
+        self.check_mesh(&mesh, Some(instance_id), 0)?;
         self.renderer.update_asset(instance_id, mesh);
         Ok(())
     }
@@ -683,5 +696,36 @@ impl CheckedRenderer {
         }
         self.frame_len()?;
         Ok(self.renderer.present(camera_state))
+    }
+}
+
+#[cfg(all(test, any(feature = "c", feature = "cpp", feature = "python")))]
+mod tests {
+    use super::*;
+    use crate::{geometry::RealTriangle, wgpu_utils::test_support::TestGpu};
+
+    /// Instance counts whose buffers no GPU can make are refused, not tried.
+    #[test]
+    fn instances_that_no_buffer_holds_are_refused() {
+        let _lock = TestGpu::new();
+        let mut renderer = CheckedRenderer::new().expect("no GPU");
+        let mesh = Mesh {
+            triangles: vec![RealTriangle {
+                v0: [0.0; 3],
+                v1: [1.0, 0.0, 0.0],
+                v2: [0.0, 1.0, 0.0],
+            }],
+            uvs: None,
+        };
+        let max = renderer.renderer.max_buffer_size();
+        // A buffer holds at most max / 28 of the 28 byte transforms
+        assert!(max / 28 < u64::from(u32::MAX), "nothing to try: {max}");
+        for instances in [max / 28 + 1, u64::from(u32::MAX)] {
+            let error = renderer
+                .check_upload(&mesh, instances)
+                .expect_err("accepted");
+            assert_eq!(error.kind, ErrorKind::InvalidArgument, "{}", error.message);
+        }
+        assert_eq!(renderer.upload_asset(mesh, 1).expect("fits"), [0]);
     }
 }

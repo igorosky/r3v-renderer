@@ -12,7 +12,7 @@ use crate::{
     geometry::RealTwist,
     markers::{MarkerInstance, MarkerShape},
     renderer::MAX_TRANSPARENT_INSTANCES,
-    wgpu_utils::replace_buffer,
+    wgpu_utils::{buffer_room, replace_buffer},
 };
 
 /// Why `opacity` would be refused, if it would.
@@ -170,15 +170,21 @@ impl<T: bytemuck::Pod> SortedInstances<T> {
         self.sorted.len() as u32 - 1
     }
 
-    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
-        if self.sorted.is_empty() {
-            return;
+    /// Uploads the instances a buffer of `max_bytes` holds, the nearest
+    /// ones. Returns how many of the farthest are left out.
+    fn upload(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, max_bytes: u64) -> u32 {
+        let stride = std::mem::size_of::<T>() as u64;
+        let room = buffer_room(max_bytes, stride);
+        let left_out = self.sorted.len().saturating_sub(room);
+        let kept = &self.sorted[left_out..];
+        if kept.is_empty() {
+            return left_out as u32;
         }
-        if self.sorted.len() > self.capacity {
-            self.capacity = self.sorted.len().next_power_of_two();
+        if kept.len() > self.capacity {
+            self.capacity = kept.len().next_power_of_two().min(room);
             let new_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some(self.label),
-                size: (self.capacity * std::mem::size_of::<T>()) as wgpu::BufferAddress,
+                size: self.capacity as u64 * stride,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
             });
@@ -188,8 +194,9 @@ impl<T: bytemuck::Pod> SortedInstances<T> {
             }
         }
         if let Some(buffer) = &self.buffer {
-            queue.write_buffer(buffer, 0, bytemuck::cast_slice(&self.sorted));
+            queue.write_buffer(buffer, 0, bytemuck::cast_slice(kept));
         }
+        left_out as u32
     }
 }
 
@@ -201,11 +208,14 @@ pub(crate) struct TransparentPass {
     assets: SortedInstances<AssetInstance>,
     markers: SortedInstances<MarkerInstance>,
     draws: Vec<TransparentDraw>,
+    /// Of the device, which the instance buffers stay below
+    max_buffer_size: u64,
 }
 
 impl TransparentPass {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(max_buffer_size: u64) -> Self {
         Self {
+            max_buffer_size,
             camera: [0.0; 3],
             items: Vec::new(),
             assets: SortedInstances::new("Transparent Asset Buffer"),
@@ -273,11 +283,31 @@ impl TransparentPass {
         self.add(center, Object::LineStrip(id));
     }
 
-    /// Sorts what was added, and uploads the instances.
+    /// Sorts what was added, and uploads the instances. The farthest ones a
+    /// buffer can not hold are not drawn.
     pub(crate) fn finish(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
         self.sort();
-        self.assets.upload(device, queue);
-        self.markers.upload(device, queue);
+        let assets = self.assets.upload(device, queue, self.max_buffer_size);
+        let markers = self.markers.upload(device, queue, self.max_buffer_size);
+        self.leave_out(assets, markers);
+    }
+
+    /// Takes the first `assets` asset instances and `markers` markers, which
+    /// were not uploaded, out of the draw calls.
+    fn leave_out(&mut self, assets: u32, markers: u32) {
+        if assets == 0 && markers == 0 {
+            return;
+        }
+        self.draws.retain_mut(|draw| {
+            let (instances, left_out) = match draw {
+                TransparentDraw::Assets { instances, .. } => (instances, assets),
+                TransparentDraw::Markers { instances, .. } => (instances, markers),
+                _ => return true,
+            };
+            *instances =
+                instances.start.saturating_sub(left_out)..instances.end.saturating_sub(left_out);
+            instances.start < instances.end
+        });
     }
 
     fn sort(&mut self) {
@@ -352,6 +382,7 @@ impl TransparentPass {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::wgpu_utils::test_support::TestGpu;
 
     /// Items of a distance and their place in the list.
     fn sorted(distances: &[f32], cap: usize) -> Vec<usize> {
@@ -421,7 +452,7 @@ mod tests {
                 opacity: 0.5,
             }
         };
-        let mut pass = TransparentPass::new();
+        let mut pass = TransparentPass::new(u64::MAX);
         pass.begin([0.0; 3]);
         for z in [1.0, 2.0, 3.0, 6.0] {
             pass.add_asset(0..3, 0, asset(z));
@@ -457,5 +488,59 @@ mod tests {
         pass.begin([0.0; 3]);
         pass.sort();
         assert!(pass.draws().is_empty());
+    }
+
+    #[test]
+    fn instances_beyond_the_largest_buffer_are_left_out() {
+        let gpu = TestGpu::new();
+        let asset = |z: f32| {
+            let mut transform = RealTwist::identity();
+            transform.linear.z = z;
+            AssetInstance {
+                transform,
+                color: [z; 3],
+                opacity: 0.5,
+            }
+        };
+        let marker = |z: f32| {
+            let mut marker: MarkerInstance = bytemuck::Zeroable::zeroed();
+            marker.position = [0.0, 0.0, z];
+            marker
+        };
+        // Room for 3 asset instances or 2 markers
+        let limit = 3 * std::mem::size_of::<AssetInstance>() as u64;
+        let mut pass = TransparentPass::new(limit);
+        for _frame in 0..2 {
+            pass.begin([0.0; 3]);
+            // All of it left out, so is its draw call
+            pass.add_asset(3..9, 0, asset(9.0));
+            for z in [1.0, 2.0, 3.0, 4.0, 5.0] {
+                pass.add_asset(0..3, 0, asset(z));
+            }
+            for z in [6.0, 7.0, 8.0] {
+                pass.add_marker(MarkerShape::Sphere, marker(z));
+            }
+            pass.add_line_strip([0.0, 0.0, 10.0], 1);
+            pass.finish(&gpu.device, &gpu.queue);
+            assert_eq!(
+                pass.draws(),
+                [
+                    TransparentDraw::LineStrip(1),
+                    TransparentDraw::Markers {
+                        shape: MarkerShape::Sphere,
+                        instances: 0..2
+                    },
+                    TransparentDraw::Assets {
+                        vertices: 0..3,
+                        texture: 0,
+                        instances: 0..3
+                    },
+                ]
+            );
+            let buffer = pass.asset_buffer().expect("a buffer");
+            assert!(buffer.size() <= limit, "{}", buffer.size());
+            let buffer = pass.marker_buffer().expect("a buffer");
+            assert!(buffer.size() <= limit, "{}", buffer.size());
+        }
     }
 }

@@ -70,6 +70,8 @@ pub(crate) struct VertexArena {
     layer_ranges: Vec<(u32, Range<u32>)>,
     /// Scratch space of `cull`: the draws that passed, with their layer
     passed: Vec<(u32, DrawIndirectArgs)>,
+    /// What `chunks_in_view` last picked, kept for its room
+    in_view: Vec<(u32, Range<u32>, [f32; 3])>,
     /// The layers `visible_buffer` holds all the draws of, when the last `cull`
     /// was without a frustum and no chunk has changed since: the next one
     /// without a frustum for the same layers has nothing to redo.
@@ -105,6 +107,7 @@ impl VertexArena {
             visible_capacity: INITIAL_DRAW_CAPACITY,
             layer_ranges: Vec::new(),
             passed: Vec::new(),
+            in_view: Vec::new(),
             unculled_layers: None,
             #[cfg(test)]
             cull_uploads: 0,
@@ -139,14 +142,15 @@ impl VertexArena {
     /// touch `frustum`, or all of them without one, to be drawn one by one:
     /// the layer, the vertices and the center of each, in layer order.
     pub fn chunks_in_view(
-        &self,
+        &mut self,
         frustum: Option<&Frustum>,
         layers: u64,
-    ) -> Vec<(u32, Range<u32>, [f32; 3])> {
+    ) -> &[(u32, Range<u32>, [f32; 3])] {
+        self.in_view.clear();
         if self.chunk_count(layers) == 0 {
-            return Vec::new();
+            return &self.in_view;
         }
-        let mut chunks: Vec<_> = self
+        let chunks = self
             .draws
             .iter()
             .zip(&self.draw_bounds)
@@ -161,10 +165,12 @@ impl VertexArena {
                     draw.first_vertex..draw.first_vertex + draw.vertex_count,
                     center(&[bounds.min, bounds.max]),
                 )
-            })
-            .collect();
-        chunks.sort_by_key(|&(layer, ..)| layer);
-        chunks
+            });
+        self.in_view.extend(chunks);
+        // In place: a stable sort would allocate
+        self.in_view
+            .sort_unstable_by_key(|(layer, vertices, _)| (*layer, vertices.start));
+        &self.in_view
     }
 
     /// Picks the chunks to draw into `visible_buffer`: those of the layers in
@@ -887,12 +893,12 @@ mod tests {
                 &box_vertices(min, max, 0.0),
             );
         }
-        let picked = |frustum, layers| -> Vec<(u32, usize, [f32; 3])> {
+        let mut picked = |frustum, layers| -> Vec<(u32, usize, [f32; 3])> {
             harness
                 .arena
                 .chunks_in_view(frustum, layers)
-                .into_iter()
-                .map(|(layer, vertices, center)| (layer, vertices.len(), center))
+                .iter()
+                .map(|(layer, vertices, center)| (*layer, vertices.len(), *center))
                 .collect()
         };
         assert_eq!(
@@ -904,6 +910,20 @@ mod tests {
             [(1, 24, [0.5; 3]), (1, 24, [55.0; 3])]
         );
         assert!(picked(None, 1 << 5).is_empty());
+    }
+
+    /// Picking the chunks of every frame makes no new list.
+    #[test]
+    fn chunks_in_view_reuses_its_list() {
+        let mut harness = Harness::new();
+        for chunk in 0..100 {
+            harness.set(chunk, 0, 1);
+        }
+        let first = harness.arena.chunks_in_view(None, ALL_LAYERS).as_ptr();
+        assert!(harness.arena.chunks_in_view(None, 0).is_empty());
+        let again = harness.arena.chunks_in_view(None, ALL_LAYERS);
+        assert_eq!((again.len(), again.as_ptr()), (100, first));
+        assert!(harness.arena.in_view.capacity() >= 100);
     }
 
     #[test]
