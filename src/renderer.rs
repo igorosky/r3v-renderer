@@ -767,9 +767,14 @@ impl Assets {
         )
     }
 
+    /// The assets that have triangles to draw.
+    fn drawable(&self) -> impl Iterator<Item = &Asset> {
+        self.assets.values().filter(|asset| asset.vertex_count > 0)
+    }
+
     /// Adds the visible transparent instances to `pass`.
     fn add_transparent(&self, pass: &mut TransparentPass) {
-        for asset in self.assets.values() {
+        for asset in self.drawable() {
             for slot in asset.slots() {
                 if !self.visible[slot] || !is_transparent(self.opacities[slot]) {
                     continue;
@@ -1559,7 +1564,7 @@ impl WgpuAccelerated {
             render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
             render_pass.set_vertex_buffer(1, self.assets.transforms.buffer.slice(..));
             render_pass.set_vertex_buffer(2, self.assets.colors.buffer.slice(..));
-            for asset in self.assets.assets.values() {
+            for asset in self.assets.drawable() {
                 for (instances, texture) in self.assets.draw_runs(asset) {
                     let texture = self.assets.texture_store.bind_group(texture);
                     render_pass.set_bind_group(1, texture, &[]);
@@ -3781,5 +3786,34 @@ mod tests {
         // What fits still goes in
         renderer.update_geometry_layer(0, vec![chunk(8, 1)]);
         assert_eq!(frame(&mut renderer).1.1, 6);
+    }
+
+    /// An asset without triangles has no part in the transparent pass, where it
+    /// would count against `MAX_TRANSPARENT_INSTANCES`.
+    #[test]
+    fn empty_assets_are_not_blended() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, camera::OrbitCamera, mesh::Mesh, wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let empty = Mesh {
+            triangles: Vec::new(),
+            uvs: None,
+        };
+        let id = renderer.upload_asset(empty, 1)[0];
+        renderer.set_asset_opacity(id, 0.5);
+        let mut output = vec![0; 16 * 16 * 4];
+        renderer.render(&OrbitCamera::default().get_state(1.0), &mut output);
+        assert!(renderer.transparent.draws().is_empty());
     }
 }

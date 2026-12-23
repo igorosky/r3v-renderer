@@ -244,7 +244,7 @@ pub trait Renderer {
     /// and, with nothing changed, when the chunks of all layers would not fit
     /// into the largest buffer of the GPU.
     fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta);
-    /// Drops every chunk of `layer`. Its visibility and color stay.
+    /// Drops every chunk of `layer`. Its visibility, color and opacity stay.
     fn clear_geometry_layer(&mut self, layer: u32);
     /// Shows or hides `layer` (shown by default). Its chunks are kept and
     /// updates still apply while it is hidden.

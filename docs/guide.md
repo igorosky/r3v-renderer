@@ -172,8 +172,8 @@ renderer.clear_geometry_layer(1);                         // drop every chunk of
   sRGB color (components in 0..1), lit like the rest, instead of by the
   colormap. `None` goes back to the colormap. Colormap settings
   (`TerrainColoring`, `color_depth_range`) do not change a tinted layer.
-- `clear_geometry_layer(layer)` drops every chunk of the layer. Its visibility
-  and tint stay.
+- `clear_geometry_layer(layer)` drops every chunk of the layer. Its visibility,
+  tint and opacity stay.
 - A layer number from `MAX_GEOMETRY_LAYERS` on panics in Rust (`RangeError` in
   JavaScript).
 - `set_geometry_layer_opacity(layer, opacity)` makes a layer
@@ -204,6 +204,9 @@ renderer.set_asset_visibility(ids[1], false);
 renderer.set_asset_opacity(ids[0], 0.4);                        // a ghost, 1.0 is opaque
 ```
 
+- `set_asset_color` takes linear RGB, unlike the colors of layers, line strips,
+  markers and billboards, which are sRGB: the same numbers are a lighter color
+  here.
 - `stl::read_file` / `read_bytes` and `obj::read_file` / `read_bytes` load a
   specific format.
 - `shapes::tessellate(&geometry)` turns a URDF box, sphere, cylinder or capsule
@@ -482,9 +485,11 @@ const labels = renderer.create_billboards({
   opacity of the set, and is blended like everything
   [transparent](#transparency), also at opacity 1. Clear parts hide nothing.
   The alpha is not premultiplied, as `getImageData` gives it.
-- Even a fully opaque billboard writes no depth, so a transparent thing with a
-  nearer center but a surface behind the billboard (typically a voxel chunk of
-  a half transparent layer) tints it.
+- A billboard with `depth_test: true` writes no depth, even a fully opaque one,
+  so a transparent thing with a nearer center but a surface behind the billboard
+  (typically a voxel chunk of a half transparent layer) tints it.
+- `MAX_BILLBOARDS` limits one set, not the number of sets: what a frame costs
+  grows with the billboards of all sets and is not bounded.
 - The texture is filtered linearly within the region: neighbors in an atlas do
   not bleed in, and the color of a clear texel does not show at the edge of an
   opaque one. A region beyond 0..1 repeats the texture, swapped corners mirror

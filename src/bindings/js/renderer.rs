@@ -597,7 +597,8 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::clear_geometry_layer`: drops every chunk of layer `layer`.
-    /// Its visibility and color stay. `RangeError` unless it is 0 to 63.
+    /// Its visibility, color and opacity stay. `RangeError` unless it is 0 to
+    /// 63.
     pub fn clear_geometry_layer(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
@@ -696,9 +697,10 @@ impl JsWgpuRenderer {
 
     /// `Renderer::update_asset`: replaces the geometry of the asset
     /// `instance_id` belongs to with a copy of `mesh`. Instance ids,
-    /// transforms, colors, opacity and visibility stay. `RangeError` for an id that was
-    /// never returned by `upload_asset` or whose asset was removed, and for a
-    /// mesh that does not fit into the largest buffer of the GPU.
+    /// transforms, colors, opacity, visibility and textures stay. `RangeError`
+    /// for an id that was never returned by `upload_asset` or whose asset was
+    /// removed, and for a mesh that does not fit into the largest buffer of the
+    /// GPU.
     pub fn update_asset(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
@@ -731,6 +733,11 @@ impl JsWgpuRenderer {
         self.with(|renderer| Ok(renderer.set_asset_visibility(instance_id, visible)?))
     }
 
+    /// `Renderer::set_asset_color`: the color of an instance, multiplied with
+    /// its texture. It is linear RGB with components in 0..1, unlike the colors
+    /// of layers, line strips, markers and billboards, which are sRGB.
+    /// `RangeError` for a component outside that range and for an id that was
+    /// never returned by `upload_asset` or whose asset was removed.
     pub fn set_asset_color(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
