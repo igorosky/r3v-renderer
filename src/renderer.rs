@@ -537,7 +537,9 @@ impl Assets {
             let (_, asset) = self.expect(id);
             (asset.vertex_offset, asset.vertex_count)
         });
-        if !fits(&self.vertex_ranges, released, vertices, ASSET_VERTEX_STRIDE) {
+        // An upload without instances keeps nothing, its mesh needs no room
+        let kept = replaced.is_some() || instances > 0;
+        if kept && !fits(&self.vertex_ranges, released, vertices, ASSET_VERTEX_STRIDE) {
             return Err(NoRoom::Vertices);
         }
         // The widest of the instance buffers
@@ -2174,6 +2176,8 @@ mod tests {
         assets.remove(&gpu.device, &gpu.queue, first);
         assert_eq!(assets.check_room(None, 30, 10, limit), Ok(()));
         assert_eq!(assets.check_room(None, 31, 1, limit), Err(NoRoom::Vertices));
+        // Without instances an upload keeps nothing, its mesh needs no room
+        assert_eq!(assets.check_room(None, 31, 0, limit), Ok(()));
     }
 
     #[test]
