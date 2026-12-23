@@ -806,3 +806,202 @@ fn opacity_of_a_removed_instance_can_not_be_set() {
     renderer.remove_asset(ids[0]);
     renderer.set_asset_opacity(ids[0], 0.5);
 }
+
+/// A rectangle facing up, around the middle of the view, its texture's top
+/// toward -Z (the top of the frame) and its left toward -X.
+fn textured_quad(width: f32, height: f32) -> Mesh {
+    let at = |u: f32, v: f32| {
+        (
+            [2.0 + (u - 0.5) * width, BLOCK_TOP, 1.0 + (v - 0.5) * height],
+            [u, v],
+        )
+    };
+    let corners = [at(0.0, 0.0), at(0.0, 1.0), at(1.0, 1.0), at(1.0, 0.0)];
+    let faces = [[0, 1, 2], [0, 2, 3]].map(|face| face.map(|k| corners[k]));
+    Mesh {
+        triangles: faces
+            .iter()
+            .map(|&[a, b, c]| RealTriangle {
+                v0: a.0,
+                v1: b.0,
+                v2: c.0,
+            })
+            .collect(),
+        uvs: Some(
+            faces
+                .iter()
+                .map(|face| face.map(|corner| corner.1))
+                .collect(),
+        ),
+    }
+}
+
+const RED_TEXEL: [u8; 4] = [255, 0, 0, 255];
+const GREEN_TEXEL: [u8; 4] = [0, 255, 0, 255];
+
+/// The BGR of the pixels left and right of the middle of the middle row.
+fn halves(renderer: &mut WgpuAccelerated) -> [[u8; 3]; 2] {
+    let frame = render(renderer);
+    [in_middle_row(&frame, LEFT), in_middle_row(&frame, RIGHT)]
+}
+
+#[test]
+fn textured_asset_shows_texture_texels() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // The texel centers are a quarter in from the sides, where the pixels are
+    let id = renderer.upload_asset(textured_quad(8.0, 8.0), 1)[0];
+    let texture = renderer.upload_texture(2, 1, &[RED_TEXEL, GREEN_TEXEL].concat());
+    renderer.set_asset_texture(id, Some(texture));
+    let [[b, g, r], [b2, g2, r2]] = halves(&mut renderer);
+    assert!(r > 200 && g < 90 && b == 0, "left {:?}", [r, g, b]);
+    assert!(g2 > 200 && r2 < 90 && b2 == 0, "right {:?}", [r2, g2, b2]);
+
+    renderer.set_asset_texture(id, None);
+    let [left, right] = halves(&mut renderer);
+    assert_close(left, right);
+    assert!(left.iter().all(|&channel| channel > 240), "{left:?}");
+}
+
+#[test]
+fn texture_color_multiplies_instance_color() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let id = renderer.upload_asset(textured_quad(8.0, 8.0), 1)[0];
+    let white = renderer.upload_texture(1, 1, &[255; 4]);
+    renderer.set_asset_texture(id, Some(white));
+    renderer.set_asset_color(id, [0.0, 1.0, 0.0]);
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(g > 240 && r == 0 && b == 0, "{:?}", [r, g, b]);
+
+    // Both count: half of the light of a gray texel in the color of the instance
+    let gray = renderer.upload_texture(1, 1, &[188, 188, 188, 255]);
+    renderer.set_asset_texture(id, Some(gray));
+    assert_within(middle(&render(&mut renderer)), [0, 186, 0], 3);
+}
+
+/// The alpha of a texture does not make an asset transparent, the opacity of
+/// the instance does.
+#[test]
+fn texture_alpha_is_ignored_by_assets() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let id = renderer.upload_asset(textured_quad(8.0, 8.0), 1)[0];
+    let clear = renderer.upload_texture(1, 1, &[255, 0, 0, 0]);
+    renderer.set_asset_texture(id, Some(clear));
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(r > 240 && g == 0 && b == 0, "{:?}", [r, g, b]);
+    renderer.set_asset_opacity(id, 0.5);
+    assert_within(middle(&render(&mut renderer)), [0, 0, srgb(0.5)], 3);
+}
+
+#[test]
+fn update_texture_changes_pixels() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let ids = renderer.upload_asset(textured_quad(8.0, 8.0), 2);
+    // The second one is below, hidden by the first
+    renderer.set_asset_transform(ids[1], moved(0.0, -1.0, 0.0));
+    let texture = renderer.upload_texture(2, 1, &[RED_TEXEL, RED_TEXEL].concat());
+    for &id in &ids {
+        renderer.set_asset_texture(id, Some(texture));
+    }
+    let [[_, g, r], [_, g2, r2]] = halves(&mut renderer);
+    assert!(r > 240 && g == 0 && r2 > 240 && g2 == 0);
+
+    renderer.update_texture(texture, &[GREEN_TEXEL, GREEN_TEXEL].concat());
+    let [[_, g, r], [_, g2, r2]] = halves(&mut renderer);
+    assert!(g > 240 && r == 0 && g2 > 240 && r2 == 0);
+}
+
+#[test]
+fn removed_texture_falls_back_to_white() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    // Removing it moves the instances after it to other slots
+    let first = renderer.upload_asset(textured_quad(8.0, 8.0), 8);
+    let ids = renderer.upload_asset(textured_quad(8.0, 8.0), 2);
+    let red = renderer.upload_texture(1, 1, &RED_TEXEL);
+    let green = renderer.upload_texture(1, 1, &GREEN_TEXEL);
+    for &id in &first {
+        renderer.set_asset_visibility(id, false);
+        renderer.set_asset_texture(id, Some(red));
+    }
+    renderer.set_asset_texture(ids[0], Some(red));
+    renderer.set_asset_texture(ids[1], Some(green));
+    renderer.set_asset_transform(ids[1], moved(0.0, -1.0, 0.0));
+    renderer.remove_asset(first[0]);
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(r > 240 && g == 0 && b == 0, "{:?}", [r, g, b]);
+
+    renderer.remove_texture(red);
+    let white = middle(&render(&mut renderer));
+    assert!(white.iter().all(|&channel| channel > 240), "{white:?}");
+    // The other texture stays on its instance
+    renderer.set_asset_visibility(ids[0], false);
+    let [b, g, r] = middle(&render(&mut renderer));
+    assert!(g > 240 && r == 0 && b == 0, "{:?}", [r, g, b]);
+    // A transparent instance falls back too
+    renderer.set_asset_opacity(ids[1], 0.5);
+    renderer.remove_texture(green);
+    assert_within(middle(&render(&mut renderer)), [srgb(0.5); 3], 4);
+}
+
+/// A removed id stays unusable, also after more uploads.
+#[test]
+#[should_panic(expected = "unknown texture 1")]
+fn removed_texture_ids_are_not_reused() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let id = renderer.upload_asset(textured_quad(8.0, 8.0), 1)[0];
+    let first = renderer.upload_texture(1, 1, &RED_TEXEL);
+    assert_eq!(first, 1);
+    assert!(renderer.has_texture(first));
+    renderer.remove_texture(first);
+    assert!(!renderer.has_texture(first));
+    assert_eq!(renderer.upload_texture(1, 1, &RED_TEXEL), 2);
+    renderer.set_asset_texture(id, Some(first));
+}
+
+/// Id 0 is the white of the renderer itself, no upload returns it.
+#[test]
+#[should_panic(expected = "texture 0 does not exist")]
+fn the_white_texture_can_not_be_removed() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    assert!(!renderer.has_texture(0));
+    renderer.remove_texture(0);
+}
+
+#[test]
+#[should_panic(expected = "texture 1 does not exist")]
+fn a_removed_texture_can_not_be_updated() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let texture = renderer.upload_texture(1, 1, &RED_TEXEL);
+    renderer.remove_texture(texture);
+    renderer.update_texture(texture, &RED_TEXEL);
+}
+
+#[test]
+#[should_panic(expected = "a 2x1 texture needs 8 bytes of RGBA, got 4")]
+fn a_texture_update_has_to_keep_the_size() {
+    let _gpu = gpu_lock();
+    let mut renderer = renderer();
+    let texture = renderer.upload_texture(2, 1, &[RED_TEXEL, RED_TEXEL].concat());
+    renderer.update_texture(texture, &RED_TEXEL);
+}
+
+#[test]
+#[should_panic(expected = "texture size must be between 1x1 and 8192x8192, got 8193x1")]
+fn a_texture_has_to_fit_the_device() {
+    let _gpu = gpu_lock();
+    renderer().upload_texture(8193, 1, &vec![0; 8193 * 4]);
+}
+
+#[test]
+#[should_panic(expected = "texture size must be between 1x1 and 8192x8192, got 0x0")]
+fn a_texture_has_to_have_pixels() {
+    let _gpu = gpu_lock();
+    renderer().upload_texture(0, 0, &[]);
+}

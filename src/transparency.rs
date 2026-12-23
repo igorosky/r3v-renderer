@@ -91,7 +91,7 @@ enum Object {
     },
     Asset {
         vertices: Range<u32>,
-        texture: u32,
+        texture: usize,
         instance: u32,
     },
     Marker {
@@ -120,7 +120,7 @@ pub(crate) enum TransparentDraw {
     /// Instances of a mesh with a texture
     Assets {
         vertices: Range<u32>,
-        texture: u32,
+        texture: usize,
         instances: Range<u32>,
     },
     /// Markers of a shape, of any sets
@@ -262,7 +262,7 @@ impl TransparentPass {
             origin,
             Object::Asset {
                 vertices,
-                texture: texture as u32,
+                texture,
                 instance,
             },
         );

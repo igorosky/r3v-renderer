@@ -16,7 +16,7 @@ use crate::{
 
 #[cfg(feature = "js")]
 use crate::{
-    lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS,
+    lines::LineDescription, markers::MarkersDescription, renderer::MAX_GEOMETRY_LAYERS, textures,
     transparency::check_opacity,
 };
 
@@ -525,6 +525,70 @@ impl CheckedRenderer {
         self.check_instance(instance_id)?;
         check_opacity(opacity).map_err(Error::invalid_argument)?;
         self.renderer.set_asset_opacity(instance_id, opacity);
+        Ok(())
+    }
+
+    /// Checks that a texture can have this size and that `len` bytes are its
+    /// pixels, which the renderer asserts on.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_texture(&self, width: u32, height: u32, len: usize) -> Result<()> {
+        textures::check_size(width, height, self.renderer.max_texture_side())
+            .and_then(|()| textures::check_data(width, height, len))
+            .map_err(Error::invalid_argument)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<usize> {
+        self.check_texture(width, height, rgba.len())?;
+        Ok(self.renderer.upload_texture(width, height, rgba))
+    }
+
+    /// `texture_id` as the renderer takes it, and the size of that texture.
+    #[cfg(feature = "js")]
+    fn check_texture_id(&self, texture_id: u64) -> Result<(usize, (u32, u32))> {
+        usize::try_from(texture_id)
+            .ok()
+            .and_then(|id| Some((id, self.renderer.texture_size(id)?)))
+            .ok_or_else(|| {
+                Error::out_of_range(format!(
+                    "texture {texture_id} does not exist or was removed"
+                ))
+            })
+    }
+
+    /// Checks that `len` bytes are new pixels for the texture `texture_id`.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_texture_update(&self, texture_id: u64, len: usize) -> Result<usize> {
+        let (texture, (width, height)) = self.check_texture_id(texture_id)?;
+        textures::check_data(width, height, len).map_err(Error::invalid_argument)?;
+        Ok(texture)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_texture(&mut self, texture_id: u64, rgba: &[u8]) -> Result<()> {
+        let texture = self.check_texture_update(texture_id, rgba.len())?;
+        self.renderer.update_texture(texture, rgba);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_texture(&mut self, texture_id: u64) -> Result<()> {
+        let (texture, _) = self.check_texture_id(texture_id)?;
+        self.renderer.remove_texture(texture);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_asset_texture(
+        &mut self,
+        instance_id: u64,
+        texture_id: Option<u64>,
+    ) -> Result<()> {
+        self.check_instance(instance_id)?;
+        let texture = texture_id
+            .map(|id| self.check_texture_id(id).map(|(texture, _)| texture))
+            .transpose()?;
+        self.renderer.set_asset_texture(instance_id, texture);
         Ok(())
     }
 

@@ -8,6 +8,7 @@ use crate::wgpu_utils::*;
 use crate::{
     Renderer, camera, geometry, grid, lines, markers, mesh,
     range_allocator::RangeAllocator,
+    textures::{self, Textures},
     transparency::{
         AssetInstance, TransparentDraw, TransparentPass, check_opacity, is_transparent,
     },
@@ -355,9 +356,8 @@ struct Assets {
     visible: Vec<bool>,
     opacities: Vec<f32>,
     textures: Vec<usize>,
-    texture_bind_groups: Vec<wgpu::BindGroup>,
-    texture_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
+    /// The textures `textures` names
+    texture_store: Textures,
     /// By the id of the first instance, the others follow it
     assets: BTreeMap<u64, Asset>,
     /// The id of the first instance of the next upload
@@ -462,30 +462,6 @@ fn create_asset_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::B
     })
 }
 
-fn create_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Asset Texture Bind Group Layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    })
-}
-
 fn create_instance_buffer<T>(
     device: &wgpu::Device,
     label: &'static str,
@@ -551,7 +527,7 @@ impl Assets {
     }
 
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let mut assets = Self {
+        Self {
             vertex_buffer: create_asset_vertex_buffer(device, INITIAL_ASSET_VERTEX_CAPACITY),
             vertex_capacity: INITIAL_ASSET_VERTEX_CAPACITY,
             vertex_ranges: RangeAllocator::default(),
@@ -561,78 +537,10 @@ impl Assets {
             visible: Vec::new(),
             opacities: Vec::new(),
             textures: Vec::new(),
-            texture_bind_groups: Vec::new(),
-            texture_layout: create_texture_layout(device),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Asset Texture Sampler"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
+            texture_store: Textures::new(device, queue),
             assets: BTreeMap::new(),
             next_id: 0,
-        };
-        assets.upload_texture(device, queue, 1, 1, &[255; 4]);
-        assets
-    }
-
-    fn upload_texture(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> usize {
-        assert_eq!(
-            rgba.len(),
-            (width * height * 4) as usize,
-            "texture data is not {width}x{height} RGBA8"
-        );
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Asset Texture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            texture.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.texture_bind_groups
-            .push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Asset Texture Bind Group"),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            }));
-        self.texture_bind_groups.len() - 1
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -691,11 +599,11 @@ impl Assets {
         if slots.end > self.visible.len() {
             self.visible.resize(slots.end, true);
             self.opacities.resize(slots.end, 1.0);
-            self.textures.resize(slots.end, 0);
+            self.textures.resize(slots.end, textures::NO_TEXTURE);
         }
         self.visible[slots.clone()].fill(true);
         self.opacities[slots.clone()].fill(1.0);
-        self.textures[slots].fill(0);
+        self.textures[slots].fill(textures::NO_TEXTURE);
         self.assets.insert(first_id, asset);
         first_id
     }
@@ -819,12 +727,23 @@ impl Assets {
 
     fn set_texture(&mut self, id: u64, texture: Option<usize>) {
         let slot = self.slot(id);
-        let texture = texture.unwrap_or(0);
-        assert!(
-            texture < self.texture_bind_groups.len(),
-            "unknown texture {texture}"
-        );
-        self.textures[slot] = texture;
+        if let Some(texture) = texture {
+            assert!(
+                self.texture_store.contains(texture),
+                "unknown texture {texture}"
+            );
+        }
+        self.textures[slot] = texture.unwrap_or(textures::NO_TEXTURE);
+    }
+
+    /// Frees a texture, the instances that have it are left without one.
+    fn remove_texture(&mut self, queue: &wgpu::Queue, texture: usize) {
+        self.texture_store.remove(queue, texture);
+        for of_instance in &mut self.textures {
+            if *of_instance == texture {
+                *of_instance = textures::NO_TEXTURE;
+            }
+        }
     }
 
     fn draw_runs(&self, asset: &Asset) -> Vec<(Range<u32>, usize)> {
@@ -964,6 +883,24 @@ impl WgpuAccelerated {
     /// since.
     pub fn has_markers(&self, markers_id: u64) -> bool {
         self.markers.contains(markers_id)
+    }
+
+    /// Whether `texture_id` was returned by `upload_texture` and not removed
+    /// since.
+    pub fn has_texture(&self, texture_id: usize) -> bool {
+        self.assets.texture_store.contains(texture_id)
+    }
+
+    /// Width and height of a texture there is.
+    #[cfg(feature = "js")]
+    pub(crate) fn texture_size(&self, texture_id: usize) -> Option<(u32, u32)> {
+        self.assets.texture_store.size(texture_id)
+    }
+
+    /// The longest side of a texture the device takes.
+    #[cfg(feature = "js")]
+    pub(crate) fn max_texture_side(&self) -> u32 {
+        self.state.device.limits().max_texture_dimension_2d
     }
 
     /// Whether `instance_id` was returned by `upload_asset` and its asset not
@@ -1261,7 +1198,7 @@ impl WgpuAccelerated {
                 label: Some("Asset Pipeline Layout"),
                 bind_group_layouts: &[
                     Some(&camera_bind_group_layout),
-                    Some(&assets.texture_layout),
+                    Some(assets.texture_store.layout()),
                 ],
                 immediate_size: 0,
             });
@@ -1557,7 +1494,8 @@ impl WgpuAccelerated {
             render_pass.set_vertex_buffer(2, self.assets.colors.buffer.slice(..));
             for asset in self.assets.assets.values() {
                 for (instances, texture) in self.assets.draw_runs(asset) {
-                    render_pass.set_bind_group(1, &self.assets.texture_bind_groups[texture], &[]);
+                    let texture = self.assets.texture_store.bind_group(texture);
+                    render_pass.set_bind_group(1, texture, &[]);
                     render_pass.draw(asset.vertices(), instances);
                 }
             }
@@ -1618,7 +1556,7 @@ impl WgpuAccelerated {
                         render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
                         render_pass.set_vertex_buffer(1, buffer.slice(..));
                     }
-                    let texture = &self.assets.texture_bind_groups[*texture as usize];
+                    let texture = self.assets.texture_store.bind_group(*texture);
                     render_pass.set_bind_group(1, texture, &[]);
                     render_pass.draw(vertices.clone(), instances.clone());
                 }
@@ -2034,13 +1972,37 @@ impl Renderer for WgpuAccelerated {
 
     /// # Panics
     ///
-    /// When `rgba` does not hold `width * height * 4` bytes.
+    /// When a side is 0 or longer than the device's
+    /// `max_texture_dimension_2d`, and when `rgba` does not hold
+    /// `width * height * 4` bytes.
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Self::TextureId {
-        let texture =
-            self.assets
-                .upload_texture(&self.state.device, &self.state.queue, width, height, rgba);
+        let texture = self.assets.texture_store.upload(
+            &self.state.device,
+            &self.state.queue,
+            width,
+            height,
+            rgba,
+        );
         self.submit_writes();
         texture
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such texture, and when `rgba` does not hold as many
+    /// bytes as it was uploaded with.
+    fn update_texture(&mut self, texture: Self::TextureId, rgba: &[u8]) {
+        self.assets
+            .texture_store
+            .update(&self.state.queue, texture, rgba);
+        self.submit_writes();
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such texture.
+    fn remove_texture(&mut self, texture: Self::TextureId) {
+        self.assets.remove_texture(&self.state.queue, texture);
     }
 
     /// # Panics
@@ -3205,6 +3167,92 @@ mod tests {
         assert!(drift.abs() < 1 << 20, "{drift} bytes");
         assert_eq!(frame(&mut renderer), before);
         renderer.remove_asset(empty[0]);
+    }
+
+    /// Textures are another upload path: what an upload or an update stages is
+    /// freed without a frame.
+    #[test]
+    fn texture_uploads_without_frames_do_not_pile_up() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const SIDE: u32 = 2048;
+        const UPDATES: usize = 50;
+        const TEXTURE_BYTES: isize = (SIDE * SIDE * 4) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let rgba = vec![128; TEXTURE_BYTES as usize];
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        let texture = renderer.upload_texture(SIDE, SIDE, &rgba);
+        let uploaded = buffer_memory() - before;
+        assert!(uploaded < TEXTURE_BYTES, "an upload left {uploaded} bytes");
+
+        for _ in 0..UPDATES {
+            renderer.update_texture(texture, &rgba);
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < TEXTURE_BYTES,
+            "{UPDATES} updates of {TEXTURE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+    }
+
+    /// Uploading and removing textures over and over, without a frame, neither
+    /// stages nor allocates for good.
+    #[test]
+    fn texture_churn_does_not_grow_gpu_memory() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const SIDE: u32 = 512;
+        const CYCLES: usize = 200;
+        const TEXTURE_BYTES: isize = (SIDE * SIDE * 4) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            let counters = device.get_internal_counters().hal;
+            (
+                counters.buffer_memory.read(),
+                counters.texture_memory.read(),
+            )
+        };
+
+        let rgba = vec![128; TEXTURE_BYTES as usize];
+        let (buffers, textures) = memory();
+        let kept = renderer.upload_texture(SIDE, SIDE, &rgba);
+        assert!(memory().1 > textures, "wgpu counts no texture memory");
+        renderer.remove_texture(kept);
+        for _ in 0..CYCLES {
+            let texture = renderer.upload_texture(SIDE, SIDE, &rgba);
+            renderer.remove_texture(texture);
+        }
+        let drift = (memory().0 - buffers, memory().1 - textures);
+        assert!(
+            drift.0.abs() < TEXTURE_BYTES && drift.1.abs() < TEXTURE_BYTES,
+            "{CYCLES} uploads and removals of {TEXTURE_BYTES} bytes moved the buffer and \
+             texture memory by {drift:?} bytes"
+        );
     }
 
     /// Markers are an upload path of their own: setting them again and again

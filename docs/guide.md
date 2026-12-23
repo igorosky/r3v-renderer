@@ -208,8 +208,51 @@ renderer.set_asset_opacity(ids[0], 0.4);                        // a ghost, 1.0 
   head of an arrow is a cone of `radius` over `shapes::ARROW_HEAD_LENGTH_SHARE`
   (0.35) of its length, the radius of its shaft is
   `shapes::ARROW_SHAFT_RADIUS_SHARE` (0.4) of the head's.
-- `upload_texture(width, height, rgba)` and `set_asset_texture(id, Some(texture))`
-  put a texture on a mesh with UV coordinates (Rust only).
+
+### Textures
+
+An image draped on a mesh, such as a map or a coverage heatmap on the ground.
+
+```rust
+let map = renderer.upload_texture(width, height, &rgba);  // 8 bit sRGB RGBA
+renderer.set_asset_texture(ids[0], Some(map));
+renderer.update_texture(map, &new_rgba);                  // same size
+renderer.remove_texture(map);                             // ids[0] is white again
+```
+
+In JavaScript, where `rgba` is a `Uint8Array` or a `Uint8ClampedArray` (the
+data of an `ImageData`) and the mesh can be a rectangle with the whole image on
+it:
+
+```js
+const [ground] = renderer.upload_asset(Mesh.quad(20, 20), 1); // in the XZ plane, facing +Y
+const map = renderer.upload_texture(image.width, image.height, image.data);
+renderer.set_asset_texture(ground, map);                      // null takes it off
+```
+
+- `rgba` holds `width * height * 4` bytes, rows from the top. Each side is at
+  least 1 and at most `max_texture_dimension_2d` of the device, 8192 here.
+  Anything else panics in Rust (`RangeError` in JavaScript, where nothing is
+  changed).
+- An instance has one texture or none (white). Instances can share one. The color of the instance multiplies it.
+- The alpha of a texture is ignored: a transparent pixel of an image shows its
+  color. How much an instance covers what is behind it is its
+  [opacity](#transparency) alone, for the whole instance.
+- Texture coordinates are those of the mesh (`Mesh::uvs`, `new Mesh(triangles,
+  uvs)` with a `Float32Array` of `u0 v0 u1 v1 u2 v2` per triangle), `(0, 0)`
+  the top left corner of the texture. Without them the texture is projected on
+  the bounding box of the mesh.
+- `Mesh.quad(width, height)` is a rectangle of `width` along X and `height`
+  along Z around the origin, with the top of the texture toward -Z and its left
+  toward -X. It is not drawn from below. JavaScript only.
+- The texture is filtered linearly and repeats outside 0..1, so along an edge
+  of a rectangle up to half a texel of the opposite edge blends
+  in. There are no mipmaps: a large image seen small may shimmer.
+- Texture ids count up from 1 and are never reused. A removed or never returned
+  id panics in Rust (`RangeError` in JavaScript). `remove_texture` frees the
+  GPU memory, and the instances that had the texture are left without one.
+- `update_texture` uploads the whole image: call it when the image changed, not
+  every frame.
 
 ### Removing and updating
 
@@ -239,7 +282,7 @@ renderer.remove_asset(ids[0]);            // the asset goes, ids[1] with it
   (`max_buffer_size`). What does not fit panics in Rust. In JavaScript
   `upload_asset` and `update_asset` throw a `RangeError` and change nothing, the
   other bindings report an invalid argument for `upload_asset`.
-- Textures from `upload_texture` are not freed by removing assets.
+- Textures are not freed by removing assets, only by `remove_texture`.
 - An upload with 0 instances keeps nothing, there would be no id to remove the
   mesh with.
 
@@ -390,6 +433,7 @@ renderer.set_geometry_layer_opacity(1, 0.5);
   JavaScript, where nothing is changed).
 - The opacity belongs to the object: updating the geometry of an asset, clearing
   a layer or changing a color or a texture keeps it. Hiding works at any opacity.
+  The alpha of a [texture](#textures) has no part in it.
 - Blending is in linear space: half of white over black is 188 in sRGB.
 
 A frame is drawn in this order:

@@ -24,8 +24,8 @@ snake_case names.
 | `robot::UrdfRobot` | `R3vUrdfRobot`, `r3v_urdf_robot_*` | `UrdfRobot` |
 | `mesh::Mesh` | `R3vMesh`, `r3v_mesh_*` | `Mesh` |
 
-Not available outside Rust: textures (`upload_texture`, `set_asset_texture`)
-and the frustum culling switch of the renderer.
+Not available outside Rust: the frustum culling switch of the renderer.
+Textures are in Rust and JavaScript, not in C, C++ and Python.
 
 Loading files:
 
@@ -33,7 +33,7 @@ Loading files:
 |---|---|---|
 | C, C++ | `r3v_stl_read_file` (STL), `r3v_mesh_from_triangles` | `r3v_urdf_read_file`, `r3v_urdf_read_str` |
 | Python | `Mesh.read_file` (STL or OBJ), `Mesh(triangles)` | `UrdfDescription.read_file`, `UrdfDescription.read_str` |
-| JS | `Mesh.read_stl_bytes`, `new Mesh(triangles)` | `UrdfDescription.read_str` |
+| JS | `Mesh.read_stl_bytes`, `new Mesh(triangles, uvs)`, `Mesh.quad` | `UrdfDescription.read_str` |
 
 Inputs are duck typed in Python and JS, so r3v-voxelizer's own `PointI` and
 `CompressedVoxelGroup` objects can be passed to the tesselator as they are.
@@ -117,6 +117,16 @@ Differences from the other languages:
   was removed or never returned by `upload_asset` is a `RangeError` (nothing is
   changed), here and in `set_asset_transform`, `set_asset_visibility`,
   `set_asset_color` and `set_asset_opacity`.
+- Textures (see the [guide](guide.md#textures)) are JavaScript and Rust only:
+  `upload_texture(width, height, rgba)` returns an id,
+  `set_asset_texture(instance_id, texture_id | null)`,
+  `update_texture(texture_id, rgba)` and `remove_texture(texture_id)`. `rgba` is
+  a `Uint8Array` or a `Uint8ClampedArray`. `new Mesh(triangles, uvs)` takes a
+  `Float32Array` of 6 texture coordinates per triangle and `Mesh.quad(width,
+  height)` makes a rectangle with the whole texture on it. A side of 0 or above
+  8192, another number of bytes or coordinates, a coordinate that is not finite
+  and an unknown or removed id are a `RangeError` (nothing is changed), an
+  argument of the wrong type a `TypeError`.
 - Meshes or instances that do not fit into the largest buffer of the GPU (see the
   [guide](guide.md#removing-and-updating)) are refused and nothing is changed:
   `upload_asset` in every binding and `update_asset` report them as they report

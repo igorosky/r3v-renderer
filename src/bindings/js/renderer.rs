@@ -16,8 +16,8 @@ use crate::{
 };
 
 use super::{
-    Result, U32_MAX, What, describe, error, f32_property, flag_property, index, integer_property,
-    mesh::JsMesh, number, numbers, object, property, range_error, string,
+    Result, U32_MAX, What, describe, error, f32_property, flag_property, index, integer,
+    integer_property, mesh::JsMesh, number, numbers, object, property, range_error, string,
     tesselator::JsGeometryDelta, twist, type_error, vector, vector_property,
 };
 
@@ -337,6 +337,23 @@ fn bytes_of(out: &JsValue, frame_len: usize) -> Result<Uint8Array> {
             )
         }
     })
+}
+
+/// A copy of `rgba`, a `Uint8Array` or a `Uint8ClampedArray` (the data of an
+/// `ImageData`). `check` takes its length before anything is copied.
+fn pixels(rgba: &JsValue, check: impl FnOnce(usize) -> Result<()>) -> Result<Vec<u8>> {
+    if let Some(bytes) = rgba.dyn_ref::<Uint8Array>() {
+        check(bytes.length() as usize)?;
+        Ok(bytes.to_vec())
+    } else if let Some(clamped) = rgba.dyn_ref::<Uint8ClampedArray>() {
+        check(clamped.length() as usize)?;
+        Ok(clamped.to_vec())
+    } else {
+        Err(type_error(format!(
+            "rgba must be a Uint8Array or a Uint8ClampedArray (got {})",
+            describe(rgba)
+        )))
+    }
 }
 
 impl Rendering {
@@ -699,6 +716,74 @@ impl JsWgpuRenderer {
         let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
         let opacity = number(&opacity, &|| "opacity".to_owned())? as f32;
         self.with(|renderer| Ok(renderer.set_asset_opacity(instance_id, opacity)?))
+    }
+
+    /// `Renderer::upload_texture`: uploads a texture of `width` by `height`
+    /// pixels of 8 bit sRGB RGBA, rows from the top, and returns its id. `rgba`
+    /// is a `Uint8Array` or a `Uint8ClampedArray` (the data of an `ImageData`)
+    /// of `width * height * 4` bytes. Ids count up from 1 and are not reused.
+    /// `RangeError` (and nothing is uploaded) for a side that is 0 or longer
+    /// than the device takes (8192) and for another number of bytes.
+    pub fn upload_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] width: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number")] height: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: JsValue,
+    ) -> Result<f64> {
+        let width = integer(&width, 0.0, U32_MAX, &|| "width".to_owned())? as u32;
+        let height = integer(&height, 0.0, U32_MAX, &|| "height".to_owned())? as u32;
+        let id = self.with(|renderer| {
+            let rgba = pixels(&rgba, |len| Ok(renderer.check_texture(width, height, len)?))?;
+            Ok(renderer.upload_texture(width, height, &rgba)?)
+        })?;
+        Ok(id as f64)
+    }
+
+    /// `Renderer::set_asset_texture`: puts a texture on an instance, `null`
+    /// takes it off. The color of the instance multiplies the texture, whose
+    /// alpha is ignored. `RangeError` for an instance or a texture that does
+    /// not exist or was removed.
+    pub fn set_asset_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] instance_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "number | null")] texture_id: JsValue,
+    ) -> Result<()> {
+        let instance_id = index(&instance_id, &|| "instance_id".to_owned())?;
+        let texture_id = if texture_id.is_null() {
+            None
+        } else {
+            Some(index(&texture_id, &|| "texture_id".to_owned())?)
+        };
+        self.with(|renderer| Ok(renderer.set_asset_texture(instance_id, texture_id)?))
+    }
+
+    /// `Renderer::update_texture`: replaces the pixels of a texture, `rgba` as
+    /// for `upload_texture` and as large. `RangeError` for another number of
+    /// bytes and for a texture that does not exist or was removed.
+    pub fn update_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] texture_id: JsValue,
+        #[wasm_bindgen(unchecked_param_type = "Uint8Array | Uint8ClampedArray")] rgba: JsValue,
+    ) -> Result<()> {
+        let texture_id = index(&texture_id, &|| "texture_id".to_owned())?;
+        self.with(|renderer| {
+            let rgba = pixels(&rgba, |len| {
+                renderer.check_texture_update(texture_id, len)?;
+                Ok(())
+            })?;
+            Ok(renderer.update_texture(texture_id, &rgba)?)
+        })
+    }
+
+    /// `Renderer::remove_texture`: removes a texture, the instances that have
+    /// it are left without one. `RangeError` for a texture that does not exist
+    /// or was removed.
+    pub fn remove_texture(
+        &self,
+        #[wasm_bindgen(unchecked_param_type = "number")] texture_id: JsValue,
+    ) -> Result<()> {
+        let texture_id = index(&texture_id, &|| "texture_id".to_owned())?;
+        self.with(|renderer| Ok(renderer.remove_texture(texture_id)?))
     }
 
     /// `Renderer::create_grid`: adds a grid and returns its id. Ids count up

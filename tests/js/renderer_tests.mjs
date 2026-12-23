@@ -1300,6 +1300,10 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.set_geometry_layer_opacity(1, 0.5),
         () => renderer.set_asset_opacity(0, 0.5),
         () => renderer.upload_asset(mesh, 1),
+        () => renderer.upload_texture(1, 1, new Uint8Array(4)),
+        () => renderer.set_asset_texture(0, null),
+        () => renderer.update_texture(1, new Uint8Array(4)),
+        () => renderer.remove_texture(1),
         () => renderer.set_asset_visibility(0, false),
         () => renderer.remove_asset(0),
         () => renderer.update_asset(0, mesh),
@@ -2224,6 +2228,192 @@ async function renderer_destroys_replaced_transparent_buffers() {
     });
 }
 
+// -------------------------------------------------------------- textures
+
+const RED_TEXEL = [255, 0, 0, 255];
+const GREEN_TEXEL = [0, 255, 0, 255];
+const texels = (...colors) => new Uint8Array(colors.flat());
+const reddish = ([r, g, b]) => r > 200 && g < 90 && b === 0;
+const greenish = ([r, g, b]) => g > 200 && r < 90 && b === 0;
+const whitish = (rgb) => rgb.every((value) => value > 240);
+
+async function renderer_draws_textured_assets() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    // The pixels a quarter in from the left, the right, the top and the bottom
+    const sample = async () => {
+        const frame = await renderNow(renderer, camera, w, h);
+        const places = [[w / 4, h / 2], [3 * w / 4, h / 2], [w / 2, h / 4], [w / 2, 3 * h / 4]];
+        return places.map(([x, y]) => rgbAt(frame, x, y));
+    };
+    const shows = async (expected, what) => {
+        const colors = await sample();
+        check(expected.every((like, k) => !like || like(colors[k])), `${what}: ${fmt(colors)}`);
+    };
+    const [id] = renderer.upload_asset(rr.Mesh.quad(6, 6), 1);
+
+    // Columns from the left, which is -X
+    const across = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    check(across === 1);
+    renderer.set_asset_texture(id, across);
+    await shows([reddish, greenish], "columns");
+
+    // Rows from the top, which is -Z. The data of an ImageData is clamped
+    const down = renderer.upload_texture(1, 2, new Uint8ClampedArray([...RED_TEXEL, ...GREEN_TEXEL]));
+    check(down === 2);
+    renderer.set_asset_texture(id, down);
+    await shows([null, null, reddish, greenish], "rows");
+
+    renderer.set_asset_color(id, [0, 1, 0]);
+    await shows([null, null, (rgb) => rgb[0] === 0 && rgb[1] < 90, greenish], "with a color");
+    renderer.set_asset_color(id, [1, 1, 1]);
+
+    renderer.update_texture(down, new Uint8ClampedArray([...GREEN_TEXEL, ...RED_TEXEL]));
+    await shows([null, null, greenish, reddish], "updated");
+    renderer.update_texture(down, texels(RED_TEXEL, RED_TEXEL));
+    await shows([reddish, reddish, reddish, reddish], "updated again");
+
+    renderer.set_asset_texture(id, null);
+    await shows([whitish, whitish, whitish, whitish], "taken off");
+
+    renderer.set_asset_texture(id, down);
+    const destroyed = [];
+    const { destroy } = GPUTexture.prototype;
+    GPUTexture.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    try {
+        await shows([reddish, reddish, reddish, reddish], "put back");
+        check(same(destroyed, []), "nothing replaced");
+        renderer.remove_texture(down);
+        check(same(destroyed, ["Asset Texture"]), `destroyed ${fmt(destroyed)}`);
+    } finally {
+        GPUTexture.prototype.destroy = destroy;
+    }
+    await shows([whitish, whitish, whitish, whitish], "removed");
+    // The other one is still there
+    renderer.set_asset_texture(id, across);
+    await shows([reddish, greenish], "the other one");
+}
+
+async function renderer_texture_checks_arguments() {
+    const renderer = await makeRenderer(8, 8);
+    const red = texels(RED_TEXEL);
+    const [instance] = renderer.upload_asset(rr.Mesh.quad(1, 1), 1);
+
+    for (const [width, height] of [[0, 1], [1, 0], [0, 0], [8193, 1], [1, 8193], [U32_MAX, U32_MAX]]) {
+        await throws(() => renderer.upload_texture(width, height, red), RangeError, "texture size");
+    }
+    for (const size of [-1, 1.5, NaN, 2 ** 32]) {
+        await throws(() => renderer.upload_texture(size, 1, red), RangeError, "width");
+        await throws(() => renderer.upload_texture(1, size, red), RangeError, "height");
+    }
+    await throws(() => renderer.upload_texture("1", 1, red), TypeError, "width");
+    await throws(() => renderer.upload_texture(1, undefined, red), TypeError, "height");
+    for (const length of [0, 3, 5, 8]) {
+        await throws(() => renderer.upload_texture(1, 1, new Uint8Array(length)), RangeError, "needs 4 bytes");
+    }
+    for (const rgba of [[255, 0, 0, 255], new Float32Array(4), new ArrayBuffer(4), null, undefined]) {
+        await throws(() => renderer.upload_texture(1, 1, rgba), TypeError, "rgba");
+    }
+    const detached = texels(RED_TEXEL);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    await throws(() => renderer.upload_texture(1, 1, detached), RangeError, "got 0");
+
+    // The largest side the device takes, and the failed uploads took no ids
+    const wide = renderer.upload_texture(8192, 1, new Uint8Array(4 * 8192));
+    check(wide === 1);
+    const texture = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    check(texture === 2);
+
+    await throws(() => renderer.update_texture(texture, red), RangeError, "needs 8 bytes");
+    await throws(() => renderer.update_texture(texture, new Uint8Array(12)), RangeError, "needs 8 bytes");
+    await throws(() => renderer.update_texture(texture, null), TypeError, "rgba");
+
+    renderer.set_asset_texture(instance, texture);
+    renderer.remove_texture(texture);
+    // Neither removed ids nor ids no upload returned, 0 among them
+    for (const id of [texture, 0, 3, 2 ** 40]) {
+        const gone = `texture ${id} `;
+        await throws(() => renderer.set_asset_texture(instance, id), RangeError, gone);
+        await throws(() => renderer.update_texture(id, red), RangeError, gone);
+        await throws(() => renderer.remove_texture(id), RangeError, gone);
+    }
+    for (const id of [-1, 0.5, NaN]) {
+        await throws(() => renderer.set_asset_texture(instance, id), RangeError, "texture_id");
+        await throws(() => renderer.update_texture(id, red), RangeError, "texture_id");
+        await throws(() => renderer.remove_texture(id), RangeError, "texture_id");
+    }
+    for (const id of ["1", undefined]) {
+        await throws(() => renderer.set_asset_texture(instance, id), TypeError, "texture_id");
+        await throws(() => renderer.remove_texture(id), TypeError, "texture_id");
+    }
+    await throws(() => renderer.set_asset_texture(instance + 1, null), RangeError, "instance 1");
+    await throws(() => renderer.set_asset_texture(instance + 1, wide), RangeError, "instance 1");
+    renderer.remove_asset(instance);
+    await throws(() => renderer.set_asset_texture(instance, wide), RangeError, "instance 0");
+
+    // Ids are not reused
+    check(renderer.upload_texture(1, 1, red) === 3);
+    renderer.remove_texture(wide);
+}
+
+async function mesh_uvs_are_checked() {
+    const triangles = [FRONT_TRIANGLE, FRONT_TRIANGLE];
+    // With none, the renderer projects the texture
+    for (const uvs of [undefined, null, new Float32Array(12), new Float32Array(12).fill(-3)]) {
+        new rr.Mesh(triangles, uvs);
+    }
+    new rr.Mesh([], new Float32Array(0));
+    for (const length of [0, 6, 11, 13, 18]) {
+        await throws(() => new rr.Mesh(triangles, new Float32Array(length)), RangeError, "6 per triangle");
+    }
+    for (const value of [NaN, Infinity, -Infinity]) {
+        const uvs = new Float32Array(12);
+        uvs[7] = value;
+        await throws(() => new rr.Mesh(triangles, uvs), RangeError, "uvs[7]");
+    }
+    for (const uvs of [Array(12).fill(0), new Float64Array(12), new Uint8Array(12), 0, "uv"]) {
+        await throws(() => new rr.Mesh(triangles, uvs), TypeError, "uvs");
+    }
+
+    // A rectangle in the XZ plane around the origin, facing +Y
+    const quad = rr.Mesh.quad(2, 4);
+    const faces = quad.triangles;
+    check(faces.length === 2);
+    const corners = faces.flatMap(({ v0, v1, v2 }) => [v0, v1, v2]);
+    check(corners.every(([x, y, z]) => Math.abs(x) === 1 && y === 0 && Math.abs(z) === 2), fmt(corners));
+    for (const { v0, v1, v2 } of faces) {
+        const [a, b] = [v1, v2].map((v) => v.map((value, axis) => value - v0[axis]));
+        check(a[2] * b[0] - a[0] * b[2] > 0, "faces down");
+    }
+    for (const size of [0, -1, NaN, Infinity, 1e39, 1e-46]) {
+        await throws(() => rr.Mesh.quad(size, 1), RangeError, "width");
+        await throws(() => rr.Mesh.quad(1, size), RangeError, "height");
+    }
+    await throws(() => rr.Mesh.quad("1", 1), TypeError, "width");
+    await throws(() => rr.Mesh.quad(1), TypeError, "height");
+
+    // The UVs given are used, until the triangles are replaced
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const green = new Float32Array(12);
+    for (let k = 0; k < green.length; k += 2) {
+        green.set([0.75, 0.5], k);
+    }
+    const square = rr.Mesh.quad(6, 6).triangles;
+    const mesh = new rr.Mesh(square, green);
+    const [id] = renderer.upload_asset(mesh, 1);
+    renderer.set_asset_texture(id, renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL)));
+    const leftPixel = async () => rgbAt(await renderNow(renderer, markersCamera(), w, h), w / 4, h / 2);
+    check(greenish(await leftPixel()), "the UVs given");
+    mesh.triangles = square;
+    renderer.update_asset(id, mesh);
+    check(reddish(await leftPixel()), "projected");
+}
+
 const TEST_CASES = [
     module_exports_its_classes,
     point_i_has_the_voxelizer_interface,
@@ -2307,6 +2497,9 @@ const TEST_CASES = [
     renderer_opacity_arguments_are_checked,
     renderer_refuses_counts_no_buffer_holds,
     renderer_destroys_replaced_transparent_buffers,
+    renderer_draws_textured_assets,
+    renderer_texture_checks_arguments,
+    mesh_uvs_are_checked,
 ];
 
 process.exit(await main(TEST_CASES));

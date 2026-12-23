@@ -112,6 +112,7 @@ struct ReadmeDoctests;
 mod bindings;
 mod hypsometric_colormap;
 mod range_allocator;
+mod textures;
 mod transparency;
 mod turbo_colormap;
 mod vertex_arena;
@@ -284,9 +285,18 @@ pub trait Renderer {
     /// for an opacity outside 0..=1.
     fn set_asset_opacity(&mut self, instance_id: Self::AssetInstanceId, opacity: f32);
     /// Uploads a texture of 8 bit sRGB RGBA pixels, rows from the top. `rgba`
-    /// holds `width * height * 4` bytes.
+    /// holds `width * height * 4` bytes, and each side is from 1 to the longest
+    /// the device takes. Anything else panics. Ids are never reused.
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Self::TextureId;
-    /// Puts a texture on an instance, `None` takes it off.
+    /// Replaces the pixels of a texture, `rgba` as large as it was uploaded
+    /// with. Panics for a texture that was removed or never made.
+    fn update_texture(&mut self, texture: Self::TextureId, rgba: &[u8]);
+    /// Removes a texture. The instances that have it are left without one, so
+    /// white times their color. Panics for a texture that was removed or never
+    /// made.
+    fn remove_texture(&mut self, texture: Self::TextureId);
+    /// Puts a texture on an instance, `None` takes it off. The color of the
+    /// instance multiplies it, its alpha is ignored.
     fn set_asset_texture(
         &mut self,
         instance_id: Self::AssetInstanceId,
