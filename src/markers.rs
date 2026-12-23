@@ -12,7 +12,7 @@ use wgpu::util::DeviceExt;
 use crate::{
     geometry::{RealTriangle, Vertex},
     shapes,
-    wgpu_utils::{BASIC_VERTEX_BUFFER_LAYOUT, srgb_to_linear},
+    wgpu_utils::{BASIC_VERTEX_BUFFER_LAYOUT, destroy_buffer, srgb_to_linear},
 };
 
 /// Most markers one set can have. A set with more is rejected.
@@ -219,16 +219,6 @@ struct Markers {
     count: usize,
 }
 
-/// Frees `buffer`. Dropping it is not enough: on the web that leaves the
-/// memory to the JavaScript garbage collector. What is queued for it is
-/// submitted first, a submission can not use a destroyed buffer.
-fn destroy(queue: &wgpu::Queue, buffer: Option<wgpu::Buffer>) {
-    if let Some(buffer) = buffer {
-        queue.submit([]);
-        buffer.destroy();
-    }
-}
-
 /// The marker sets of a renderer.
 pub(crate) struct MarkerBatch {
     pipeline: wgpu::RenderPipeline,
@@ -375,7 +365,9 @@ impl MarkerBatch {
         set.count = count;
         let fits = count <= set.capacity && set.capacity <= 4 * count.max(MIN_CAPACITY);
         if count == 0 || !fits {
-            destroy(queue, set.buffer.take());
+            if let Some(buffer) = set.buffer.take() {
+                destroy_buffer(queue, buffer);
+            }
             set.capacity = 0;
         }
         if count == 0 {
@@ -398,7 +390,9 @@ impl MarkerBatch {
             .sets
             .remove(&id)
             .unwrap_or_else(|| panic!("markers {id} do not exist"));
-        destroy(queue, set.buffer);
+        if let Some(buffer) = set.buffer {
+            destroy_buffer(queue, buffer);
+        }
     }
 
     pub(crate) fn contains(&self, id: u64) -> bool {

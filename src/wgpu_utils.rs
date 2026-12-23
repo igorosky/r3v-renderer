@@ -18,6 +18,19 @@ pub const BASIC_VERTEX_BUFFER_LAYOUT: wgpu::VertexBufferLayout = wgpu::VertexBuf
     ],
 };
 
+/// Frees `buffer`. Dropping it is not enough: on the web that leaves the
+/// memory to the JavaScript garbage collector. What is queued for it is
+/// submitted first, a submission can not use a destroyed buffer.
+pub fn destroy_buffer(queue: &wgpu::Queue, buffer: wgpu::Buffer) {
+    queue.submit([]);
+    buffer.destroy();
+}
+
+/// Puts `new` in place of `buffer`, which is freed as by `destroy_buffer`.
+pub fn replace_buffer(queue: &wgpu::Queue, buffer: &mut wgpu::Buffer, new: wgpu::Buffer) {
+    destroy_buffer(queue, std::mem::replace(buffer, new));
+}
+
 pub fn create_draw_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Vertex Arena Draw Buffer"),

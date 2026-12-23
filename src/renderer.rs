@@ -405,15 +405,6 @@ fn asset_vertices(mesh: &mesh::Mesh) -> Vec<AssetVertex> {
         .collect()
 }
 
-/// Puts `new` in place of `buffer` and frees the old one. Dropping it is not
-/// enough: on the web that leaves the memory to the JavaScript garbage
-/// collector. What is queued for the old buffer is submitted first, a
-/// submission can not use a destroyed buffer.
-fn replace_buffer(queue: &wgpu::Queue, buffer: &mut wgpu::Buffer, new: wgpu::Buffer) {
-    queue.submit([]);
-    std::mem::replace(buffer, new).destroy();
-}
-
 fn create_asset_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some("Asset Vertex Buffer"),
@@ -1266,7 +1257,7 @@ impl WgpuAccelerated {
                 mapped_at_creation: false,
             })
         };
-        self.render_targets = Some(RenderTargets {
+        let old_targets = self.render_targets.replace(RenderTargets {
             width: config.width,
             height: config.height,
             render_texture: texture,
@@ -1277,6 +1268,9 @@ impl WgpuAccelerated {
             padded_bytes_per_row,
             unpadded_bytes_per_row,
         });
+        for buffer in old_targets.into_iter().flat_map(|old| old.output_buffers) {
+            destroy_buffer(&self.state.queue, buffer);
+        }
         self.frame_index = 0;
     }
 
@@ -1768,14 +1762,15 @@ impl Renderer for WgpuAccelerated {
     ///
     /// When there is no such grid, and as [`Renderer::create_grid`] does.
     fn update_grid(&mut self, grid_id: Self::GridId, description: Self::GridDescription) {
-        self.grids.update(&self.state.device, grid_id, description);
+        self.grids
+            .update(&self.state.device, &self.state.queue, grid_id, description);
     }
 
     /// # Panics
     ///
     /// When there is no such grid.
     fn remove_grid(&mut self, grid_id: Self::GridId) {
-        self.grids.remove(grid_id);
+        self.grids.remove(&self.state.queue, grid_id);
     }
 
     fn create_line_strip(&mut self, description: Self::LineDescription) -> Self::LineId {
@@ -1796,7 +1791,7 @@ impl Renderer for WgpuAccelerated {
     }
 
     fn remove_line_strip(&mut self, id: Self::LineId) {
-        self.lines.remove(id);
+        self.lines.remove(&self.state.queue, id);
     }
 
     fn create_markers(&mut self, description: Self::MarkersDescription) -> Self::MarkersId {

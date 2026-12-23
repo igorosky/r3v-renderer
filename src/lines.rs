@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 
 use wgpu::util::DeviceExt;
 
-use crate::wgpu_utils::srgb_to_linear;
+use crate::wgpu_utils::{destroy_buffer, srgb_to_linear};
 
 /// Most points one strip can have. A strip with more is rejected.
 pub const MAX_LINE_POINTS: usize = 1 << 20;
@@ -131,7 +131,9 @@ struct Strip {
     points: usize,
     width_px: f32,
     depth_test: bool,
-    /// The frame size and the width of this strip
+    /// `[width_px, 0, 0, 0]`
+    style_buffer: wgpu::Buffer,
+    /// The frame size and `style_buffer`
     bind_group: wgpu::BindGroup,
 }
 
@@ -287,13 +289,14 @@ impl LineBatch {
         );
     }
 
-    fn bind_group(&self, device: &wgpu::Device, width_px: f32) -> wgpu::BindGroup {
-        let style = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+    /// The style buffer of a strip of `width_px`, and the bind group with it.
+    fn style(&self, device: &wgpu::Device, width_px: f32) -> (wgpu::Buffer, wgpu::BindGroup) {
+        let style_buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Line Style Buffer"),
             contents: bytemuck::bytes_of(&[width_px, 0.0, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
-        device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("Line Style Bind Group"),
             layout: &self.style_layout,
             entries: &[
@@ -303,10 +306,11 @@ impl LineBatch {
                 },
                 wgpu::BindGroupEntry {
                     binding: 1,
-                    resource: style.as_entire_binding(),
+                    resource: style_buffer.as_entire_binding(),
                 },
             ],
-        })
+        });
+        (style_buffer, bind_group)
     }
 
     /// Adds a strip. The caller has validated `description`, and submits the
@@ -319,13 +323,15 @@ impl LineBatch {
     ) -> u64 {
         let id = self.next_id;
         self.next_id += 1;
+        let (style_buffer, bind_group) = self.style(device, description.width_px);
         let mut strip = Strip {
             buffer: None,
             capacity: 0,
             points: 0,
             width_px: description.width_px,
             depth_test: description.depth_test,
-            bind_group: self.bind_group(device, description.width_px),
+            style_buffer,
+            bind_group,
         };
         Self::upload(device, queue, &mut strip, &encode(description));
         self.strips.insert(id, strip);
@@ -341,11 +347,13 @@ impl LineBatch {
         id: u64,
         description: &LineDescription,
     ) {
-        let bind_group = (self.strips[&id].width_px != description.width_px)
-            .then(|| self.bind_group(device, description.width_px));
         let strip = self.strips.get_mut(&id).expect("the caller checked the id");
-        if let Some(bind_group) = bind_group {
-            strip.bind_group = bind_group;
+        if strip.width_px != description.width_px {
+            queue.write_buffer(
+                &strip.style_buffer,
+                0,
+                bytemuck::bytes_of(&[description.width_px, 0.0, 0.0, 0.0]),
+            );
             strip.width_px = description.width_px;
         }
         strip.depth_test = description.depth_test;
@@ -353,25 +361,31 @@ impl LineBatch {
     }
 
     /// Writes `points` into the buffer of `strip`, which gets a new one when
-    /// they do not fit (or fill a fraction of it, so that a strip that
+    /// they do not fit (or fill a small part of it, so that a strip that
     /// shrank gives its memory back).
     fn upload(device: &wgpu::Device, queue: &wgpu::Queue, strip: &mut Strip, points: &[LinePoint]) {
         strip.points = if points.len() < 2 { 0 } else { points.len() };
         if strip.points == 0 {
-            strip.buffer = None;
+            if let Some(buffer) = strip.buffer.take() {
+                destroy_buffer(queue, buffer);
+            }
             strip.capacity = 0;
             return;
         }
-        let fits = points.len() <= strip.capacity && points.len() * 4 >= strip.capacity;
+        let fits =
+            points.len() <= strip.capacity && strip.capacity <= 4 * points.len().max(MIN_CAPACITY);
         if !fits || strip.buffer.is_none() {
             let capacity = (points.len() + (points.len() / GROWTH_DIVISOR).max(MIN_CAPACITY))
                 .min(MAX_LINE_POINTS);
-            strip.buffer = Some(device.create_buffer(&wgpu::BufferDescriptor {
+            let new_buffer = device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("Line Strip Buffer"),
                 size: capacity as wgpu::BufferAddress * POINT_STRIDE,
                 usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                 mapped_at_creation: false,
-            }));
+            });
+            if let Some(old) = strip.buffer.replace(new_buffer) {
+                destroy_buffer(queue, old);
+            }
             strip.capacity = capacity;
         }
         queue.write_buffer(
@@ -381,10 +395,15 @@ impl LineBatch {
         );
     }
 
-    pub(crate) fn remove(&mut self, id: u64) {
-        self.strips
+    pub(crate) fn remove(&mut self, queue: &wgpu::Queue, id: u64) {
+        let strip = self
+            .strips
             .remove(&id)
             .unwrap_or_else(|| panic!("line strip {id} does not exist"));
+        if let Some(buffer) = strip.buffer {
+            destroy_buffer(queue, buffer);
+        }
+        destroy_buffer(queue, strip.style_buffer);
     }
 
     pub(crate) fn contains(&self, id: u64) -> bool {

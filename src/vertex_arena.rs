@@ -200,7 +200,8 @@ impl VertexArena {
 
         if self.visible_draws.len() > self.visible_capacity {
             self.visible_capacity = self.visible_draws.len().next_power_of_two();
-            self.visible_buffer = create_draw_buffer(device, self.visible_capacity);
+            let new_buffer = create_draw_buffer(device, self.visible_capacity);
+            replace_buffer(queue, &mut self.visible_buffer, new_buffer);
         }
         queue.write_buffer(
             &self.visible_buffer,
@@ -377,7 +378,7 @@ impl VertexArena {
             );
         }
         queue.submit(Some(encoder.finish()));
-        self.vertex_buffer = new_buffer;
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
         self.vertex_capacity = new_capacity;
     }
 
@@ -403,7 +404,7 @@ impl VertexArena {
         }
         queue.submit(Some(encoder.finish()));
 
-        self.vertex_buffer = new_buffer;
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
         self.high_water = high_water;
         self.free_lists.clear();
         self.free_slots = 0;

@@ -1130,46 +1130,115 @@ async function renderer_update_asset_checks_arguments() {
     check(same([...await renderNow(renderer, camera, w, h)], before));
 }
 
-// Dropping a buffer does nothing on the web, its memory comes back only when
-// the JavaScript object is collected.
-async function renderer_destroys_replaced_asset_buffers() {
-    const [w, h] = [32, 32];
-    const renderer = await makeRenderer(w, h);
-    const destroyed = [];
-    const destroy = GPUBuffer.prototype.destroy;
+/**
+ * Runs `test` with `taken()`, the sorted labels of the GPU buffers destroyed
+ * since it was last called. Dropping a buffer does nothing on the web, its
+ * memory comes back only when the JavaScript object is collected, so what the
+ * renderer replaces it has to destroy. `made()` gives the labels of the buffers
+ * created since it was last called.
+ */
+async function recordingDestroyedBuffers(test) {
+    const [destroyed, created] = [[], []];
+    const { destroy } = GPUBuffer.prototype;
+    const { createBuffer } = GPUDevice.prototype;
     GPUBuffer.prototype.destroy = function () {
         destroyed.push(this.label);
         destroy.call(this);
     };
-    const taken = () => destroyed.splice(0).sort();
+    GPUDevice.prototype.createBuffer = function (descriptor) {
+        created.push(descriptor.label);
+        return createBuffer.call(this, descriptor);
+    };
+    try {
+        await test(() => destroyed.splice(0).sort(), () => created.splice(0).sort());
+    } finally {
+        GPUBuffer.prototype.destroy = destroy;
+        GPUDevice.prototype.createBuffer = createBuffer;
+    }
+}
 
+async function renderer_destroys_replaced_asset_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
     const mesh = new rr.Mesh([FRONT_TRIANGLE]);
     const camera = new rr.OrbitCamera();
     const [kept] = renderer.upload_asset(mesh, 1);
     const before = [...await renderNow(renderer, camera, w, h)];
     const same_frame = async () => same([...await renderNow(renderer, camera, w, h)], before);
 
-    // More instances than the instance buffers hold at first
-    const many = renderer.upload_asset(mesh, 1024);
-    check(same(taken(), ["Asset Color Buffer", "Asset Transform Buffer"]), "instance growth");
-    for (const id of many) {
-        renderer.set_asset_visibility(id, false);
-    }
-    check(await same_frame());
+    await recordingDestroyedBuffers(async (taken) => {
+        // More instances than the instance buffers hold at first
+        const many = renderer.upload_asset(mesh, 1024);
+        check(same(taken(), ["Asset Color Buffer", "Asset Transform Buffer"]), "instance growth");
+        for (const id of many) {
+            renderer.set_asset_visibility(id, false);
+        }
+        check(await same_frame());
 
-    // More vertices than the vertex buffer holds at first
-    renderer.update_asset(many[0], new rr.Mesh(Array(350_000).fill(FRONT_TRIANGLE)));
-    check(same(taken(), ["Asset Vertex Buffer"]), "vertex growth");
-    check(await same_frame());
+        // More vertices than the vertex buffer holds at first
+        renderer.update_asset(many[0], new rr.Mesh(Array(350_000).fill(FRONT_TRIANGLE)));
+        check(same(taken(), ["Asset Vertex Buffer"]), "vertex growth");
+        check(await same_frame());
 
-    // Closing the hole the big mesh leaves in front of another one
-    const [last] = renderer.upload_asset(mesh, 1);
-    renderer.set_asset_visibility(last, false);
-    check(same(taken(), []), "nothing replaced");
-    renderer.remove_asset(many[0]);
-    check(same(taken(), ["Asset Vertex Buffer"]), "compaction");
-    check(await same_frame());
-    renderer.remove_asset(kept);
+        // Closing the hole the big mesh leaves in front of another one
+        const [last] = renderer.upload_asset(mesh, 1);
+        renderer.set_asset_visibility(last, false);
+        check(same(taken(), []), "nothing replaced");
+        renderer.remove_asset(many[0]);
+        check(same(taken(), ["Asset Vertex Buffer"]), "compaction");
+        check(await same_frame());
+        renderer.remove_asset(kept);
+    });
+}
+
+async function renderer_destroys_replaced_output_buffers() {
+    const renderer = await makeRenderer(32, 32);
+    renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const camera = new rr.OrbitCamera();
+    await recordingDestroyedBuffers(async (taken) => {
+        check(lit(await renderNow(renderer, camera, 32, 32), 32, 16, 16));
+        check(same(taken(), []), "nothing replaced");
+        renderer.configure(new rr.WgpuRendererConfiguration(16, 8));
+        check(lit(await renderNow(renderer, camera, 16, 8), 16, 8, 4));
+        check(same(taken(), ["Output Buffer", "Output Buffer"]), "resize");
+    });
+}
+
+async function renderer_destroys_replaced_geometry_buffers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([3.2, 3.2, 0], 12);
+    /** A block in each of `side` by `side` chunks. */
+    const blocks = (side, voxelSize) => {
+        const tesselator = makeTesselator(voxelSize);
+        const points = [];
+        for (let x = 0; x < side; x++) {
+            for (let y = 0; y < side; y++) {
+                points.push(new rr.PointI(16 * x, 16 * y, 0, U32_MAX));
+            }
+        }
+        tesselator.update_input_geometry(points);
+        return tesselator.get_output_geometry_delta();
+    };
+
+    renderer.update_geometry_layer(0, blocks(1, 0.5));
+    const before = [...await renderNow(renderer, camera, w, h)];
+    check(countLit(Uint8Array.from(before), w, h) > 0);
+
+    await recordingDestroyedBuffers(async (taken) => {
+        // More vertices than the arena holds at first
+        renderer.update_geometry_layer(1, blocks(40, 0.01));
+        check(same(taken(), ["Vertex Arena Buffer"]), "vertex growth");
+        // More chunks in view than the draw buffer holds at first
+        const grown = await renderNow(renderer, camera, w, h);
+        check(same(taken(), ["Vertex Arena Draw Buffer"]), "draw growth");
+        check(countLit(grown, w, h) > countLit(Uint8Array.from(before), w, h));
+        // Most of the arena free: it is compacted
+        renderer.clear_geometry_layer(1);
+        check(same(taken(), ["Vertex Arena Buffer"]), "compaction");
+        check(same([...await renderNow(renderer, camera, w, h)], before));
+        check(same(taken(), []), "nothing replaced");
+    });
 }
 
 async function renderer_resize_restarts_readback() {
@@ -1601,6 +1670,38 @@ async function renderer_grid_checks_arguments() {
     await throws(() => renderer.remove_frame(5), TypeError, "frame");
 }
 
+async function renderer_destroys_replaced_grid_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const shown = async () => [...await renderNow(renderer, topDown(), w, h)];
+    const id = renderer.create_grid(orangeFloor());
+    const before = await shown();
+
+    await recordingDestroyedBuffers(async (taken) => {
+        renderer.update_grid(id, orangeFloor({ color: [0, 1, 0] }));
+        renderer.update_grid(id, orangeFloor());
+        check(same(taken(), []), "the lines stay");
+        renderer.update_grid(id, orangeFloor({ resolution: [0.5, 0.5, 0.5] }));
+        check(same(taken(), ["Grid Vertex Buffer"]), "resolution");
+        renderer.update_grid(id, orangeFloor({ size: [0, 0, 0] }));
+        check(same(taken(), ["Grid Vertex Buffer"]), "emptied");
+        renderer.update_grid(id, orangeFloor());
+        check(same(taken(), []));
+        check(same(await shown(), before));
+
+        // More grids than the instance buffer holds at first
+        const more = Array.from({ length: 16 }, () => renderer.create_grid(orangeFloor()));
+        check(same(await shown(), before));
+        check(same(taken(), ["Grid Instance Buffer"]), "instance growth");
+
+        for (const other of [id, ...more]) {
+            renderer.remove_grid(other);
+        }
+        check(same(taken(), Array(17).fill("Grid Vertex Buffer")), "removal");
+        check(countLit(await renderNow(renderer, topDown(), w, h), w, h) === 0);
+    });
+}
+
 // ----------------------------------------------------------- line strips
 
 const RED_BGR = [0, 0, 255];
@@ -1743,6 +1844,57 @@ async function renderer_line_strip_checks_arguments() {
     await throws(() => renderer.remove_line_strip(widest), RangeError, "line strip 0");
     await throws(() => renderer.update_line_strip(widest, acrossTheFrame()), RangeError, "line strip 0");
     check(renderer.create_line_strip(acrossTheFrame()) === 1);
+}
+
+async function renderer_destroys_replaced_line_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const shown = async () => [...await renderNow(renderer, camera, w, h)];
+    /** `count` points across the middle of the frame. */
+    const path = (count, fields = {}) => acrossTheFrame({
+        points: new Float32Array(Array.from({ length: count }, (_, k) => [-10 + 20 * k / Math.max(count - 1, 1), 0, 0]).flat()),
+        ...fields,
+    });
+
+    const id = renderer.create_line_strip(path(2));
+    const thin = await shown();
+    renderer.update_line_strip(id, path(2, { width_px: 12 }));
+    const wide = await shown();
+    check(!same(wide, thin));
+
+    await recordingDestroyedBuffers(async (taken, made) => {
+        // A few points that change are written into the same buffer
+        for (const count of [2, 3, 4, 5, 2]) {
+            renderer.update_line_strip(id, path(count));
+            renderer.update_line_strip(id, path(count));
+        }
+        check(same(made(), []) && same(taken(), []), "a small strip keeps its buffer");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(2, { width_px: 12 }));
+        check(same(made(), []) && same(taken(), []), "the width is written in place");
+        check(same(await shown(), wide));
+
+        renderer.update_line_strip(id, path(100));
+        check(same(taken(), ["Line Strip Buffer"]), "growth");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(2));
+        check(same(taken(), ["Line Strip Buffer"]), "shrinking");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(1));
+        check(same(taken(), ["Line Strip Buffer"]), "emptied");
+        check(countLit(Uint8Array.from(await shown()), w, h) === 0);
+        renderer.update_line_strip(id, path(2));
+        check(same(taken(), []));
+        check(same(await shown(), thin));
+
+        renderer.remove_line_strip(id);
+        check(same(taken(), ["Line Strip Buffer", "Line Style Buffer"]), "removal");
+        const short = renderer.create_line_strip(path(1));
+        renderer.remove_line_strip(short);
+        check(same(taken(), ["Line Style Buffer"]), "removal of an empty strip");
+        check(countLit(Uint8Array.from(await shown()), w, h) === 0);
+    });
 }
 
 // ----------------------------------------------------------------- markers
@@ -1888,32 +2040,25 @@ async function renderer_marker_arguments_are_checked() {
     await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
 }
 
-// Dropping a buffer does nothing on the web, its memory comes back only when
-// the JavaScript object is collected.
 async function renderer_destroys_replaced_marker_buffers() {
     const renderer = await makeRenderer(4, 4);
-    const destroyed = [];
-    const destroy = GPUBuffer.prototype.destroy;
-    GPUBuffer.prototype.destroy = function () {
-        destroyed.push(this.label);
-        destroy.call(this);
-    };
-    const taken = () => destroyed.splice(0);
     const many = (count) => rowOfSpheres({ positions: new Float32Array(3 * count), colors: new Float32Array([1, 1, 1]) });
 
-    const id = renderer.create_markers(many(100));
-    renderer.update_markers(id, many(100));
-    check(same(taken(), []), "the buffer is written again");
-    renderer.update_markers(id, many(1000));
-    check(same(taken(), ["Marker Instance Buffer"]), "growth");
-    renderer.update_markers(id, many(10));
-    check(same(taken(), ["Marker Instance Buffer"]), "shrinking");
-    renderer.update_markers(id, many(0));
-    check(same(taken(), ["Marker Instance Buffer"]), "emptied");
-    renderer.update_markers(id, many(10));
-    check(same(taken(), []));
-    renderer.remove_markers(id);
-    check(same(taken(), ["Marker Instance Buffer"]), "removal");
+    await recordingDestroyedBuffers(async (taken) => {
+        const id = renderer.create_markers(many(100));
+        renderer.update_markers(id, many(100));
+        check(same(taken(), []), "the buffer is written again");
+        renderer.update_markers(id, many(1000));
+        check(same(taken(), ["Marker Instance Buffer"]), "growth");
+        renderer.update_markers(id, many(10));
+        check(same(taken(), ["Marker Instance Buffer"]), "shrinking");
+        renderer.update_markers(id, many(0));
+        check(same(taken(), ["Marker Instance Buffer"]), "emptied");
+        renderer.update_markers(id, many(10));
+        check(same(taken(), []));
+        renderer.remove_markers(id);
+        check(same(taken(), ["Marker Instance Buffer"]), "removal");
+    });
 }
 
 const TEST_CASES = [
@@ -1971,6 +2116,8 @@ const TEST_CASES = [
     renderer_rejects_removed_instances,
     renderer_update_asset_checks_arguments,
     renderer_destroys_replaced_asset_buffers,
+    renderer_destroys_replaced_output_buffers,
+    renderer_destroys_replaced_geometry_buffers,
     renderer_resize_restarts_readback,
     renderer_is_busy_while_rendering,
     renderer_survives_a_detached_out,
@@ -1985,8 +2132,10 @@ const TEST_CASES = [
     renderer_draws_grids,
     renderer_grid_follows_frames,
     renderer_grid_checks_arguments,
+    renderer_destroys_replaced_grid_buffers,
     renderer_draws_line_strips,
     renderer_line_strip_checks_arguments,
+    renderer_destroys_replaced_line_buffers,
     renderer_draws_markers,
     renderer_marker_arguments_are_checked,
     renderer_destroys_replaced_marker_buffers,
