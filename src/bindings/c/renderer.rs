@@ -167,6 +167,8 @@ pub extern "C" fn r3v_wgpu_renderer_configure(
 
 /// `Renderer::update_geometry`: replaces the triangles of every chunk in
 /// `delta`. Takes ownership of `delta`, which is freed on failure too.
+/// `R3V_INVALID_ARGUMENT`, with nothing changed, when the chunks would not fit
+/// into the largest buffer of the GPU.
 #[unsafe(no_mangle)]
 pub extern "C" fn r3v_wgpu_renderer_update_geometry(
     renderer: *mut R3vWgpuRenderer,
@@ -175,7 +177,7 @@ pub extern "C" fn r3v_wgpu_renderer_update_geometry(
     status(|| {
         let delta = unsafe { take_handle(delta, "delta") }?;
         let renderer = unsafe { arg_mut(renderer, "renderer") }?;
-        renderer.0.update_geometry(delta.0);
+        renderer.0.update_geometry(delta.0)?;
         Ok(())
     })
 }

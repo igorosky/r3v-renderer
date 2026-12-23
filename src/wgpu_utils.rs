@@ -254,6 +254,18 @@ pub(crate) mod test_support {
 
     impl TestGpu {
         pub fn new() -> Self {
+            Self::with_limits(wgpu::Limits::default())
+        }
+
+        /// A device whose largest buffer is `max_bytes`.
+        pub fn with_max_buffer_size(max_bytes: u64) -> Self {
+            Self::with_limits(wgpu::Limits {
+                max_buffer_size: max_bytes,
+                ..Default::default()
+            })
+        }
+
+        fn with_limits(required_limits: wgpu::Limits) -> Self {
             static LOCK: Mutex<()> = Mutex::new(());
             let guard = LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
             let instance = wgpu::Instance::default();
@@ -262,8 +274,11 @@ pub(crate) mod test_support {
             )
             .expect("no wgpu adapter available");
             let (device, queue) =
-                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor::default()))
-                    .expect("failed to create wgpu device");
+                pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                    required_limits,
+                    ..Default::default()
+                }))
+                .expect("failed to create wgpu device");
             Self {
                 device,
                 queue,

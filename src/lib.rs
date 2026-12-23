@@ -240,7 +240,9 @@ pub trait Renderer {
     /// Like `update_geometry` for geometry layer `layer`, which has chunks
     /// of its own: the same chunk index in two layers makes two chunks.
     /// Layers are numbered `0..renderer::MAX_GEOMETRY_LAYERS` and start
-    /// empty, visible and drawn by the colormap. Panics for a layer beyond.
+    /// empty, visible and drawn by the colormap. Panics for a layer beyond,
+    /// and, with nothing changed, when the chunks of all layers would not fit
+    /// into the largest buffer of the GPU.
     fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta);
     /// Drops every chunk of `layer`. Its visibility and color stay.
     fn clear_geometry_layer(&mut self, layer: u32);

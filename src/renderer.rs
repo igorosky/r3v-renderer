@@ -817,6 +817,14 @@ impl Assets {
     }
 }
 
+/// The vertices each chunk of `delta` has, as `(index, count)`.
+fn vertex_counts(delta: &[geometry::TriangleChunk]) -> Vec<(geometry::DiscretePoint, usize)> {
+    delta
+        .iter()
+        .map(|chunk| (chunk.index, 3 * chunk.triangles.len()))
+        .collect()
+}
+
 /// Renderer running on the GPU through wgpu.
 ///
 /// There are two kinds. [`WgpuAccelerated::new`] makes one that returns frames
@@ -953,6 +961,22 @@ impl WgpuAccelerated {
             .check_room(replaced, vertices, instances, max_bytes)
     }
 
+    /// Whether the chunks of `delta` fit into `layer`, next to the chunks of
+    /// all layers, into the largest buffer of the device.
+    #[cfg(any(feature = "c", feature = "cpp", feature = "python", feature = "js"))]
+    pub(crate) fn check_geometry_room(
+        &self,
+        layer: u32,
+        delta: &[geometry::TriangleChunk],
+    ) -> Result<(), NoRoom> {
+        let counts = vertex_counts(delta);
+        if self.vertex_arena.fits(&self.state.device, layer, &counts) {
+            Ok(())
+        } else {
+            Err(NoRoom::Vertices)
+        }
+    }
+
     /// Hides or shows the voxel geometry. It is kept while hidden, and
     /// updates still apply to it.
     pub fn set_environment_visible(&mut self, visible: bool) {
@@ -984,7 +1008,20 @@ impl WgpuAccelerated {
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
             .ok()?;
-        Self::from_adapter(&adapter, OFFSCREEN_FORMAT).await
+        let max_buffer_size = adapter.limits().max_buffer_size;
+        Self::from_adapter(&adapter, OFFSCREEN_FORMAT, max_buffer_size).await
+    }
+
+    /// A renderer whose largest buffer is `max_bytes`, to test what does not
+    /// fit.
+    #[cfg(test)]
+    pub(crate) fn with_max_buffer_size(max_bytes: u64) -> Self {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("no wgpu adapter available");
+        pollster::block_on(Self::from_adapter(&adapter, OFFSCREEN_FORMAT, max_bytes))
+            .expect("no GPU device")
     }
 
     /// A renderer drawing into `target` (e.g. a canvas on the web) with
@@ -1037,7 +1074,8 @@ impl WgpuAccelerated {
                 vec![view_format]
             },
         };
-        let mut renderer = Self::from_adapter(&adapter, view_format)
+        let max_buffer_size = adapter.limits().max_buffer_size;
+        let mut renderer = Self::from_adapter(&adapter, view_format, max_buffer_size)
             .await
             .ok_or_else(|| anyhow::anyhow!("no GPU device is available for the surface"))?;
         renderer.surface = Some(SurfaceTargets {
@@ -1049,13 +1087,15 @@ impl WgpuAccelerated {
         Ok(renderer)
     }
 
-    /// A renderer on a device of `adapter`, drawing in `color_format`.
+    /// A renderer on a device of `adapter` with buffers of up to
+    /// `max_buffer_size` bytes, drawing in `color_format`.
     async fn from_adapter(
         adapter: &wgpu::Adapter,
         color_format: wgpu::TextureFormat,
+        max_buffer_size: u64,
     ) -> Option<Self> {
         let required_limits = wgpu::Limits {
-            max_buffer_size: adapter.limits().max_buffer_size,
+            max_buffer_size,
             ..Default::default()
         };
         let (device, queue) = adapter
@@ -1887,9 +1927,19 @@ impl Renderer for WgpuAccelerated {
         self.update_geometry_layer(0, geometry_delta);
     }
 
+    /// # Panics
+    ///
+    /// For a layer of `MAX_GEOMETRY_LAYERS` or more, and, with nothing changed,
+    /// when the chunks of all layers would not fit into the largest buffer of
+    /// the GPU.
     fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta) {
         assert_layer(layer);
         let device = &self.state.device;
+        let counts = vertex_counts(&geometry_delta);
+        assert!(
+            self.vertex_arena.reserve(device, layer, &counts),
+            "the chunks do not fit into the largest buffer of the GPU"
+        );
         let queue = &self.state.queue;
         let mut vertices = Vec::new();
         for geometry::TriangleChunk {
@@ -3622,6 +3672,7 @@ mod tests {
         let mut renderer = pollster::block_on(WgpuAccelerated::from_adapter(
             &adapter,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            adapter.limits().max_buffer_size,
         ))
         .expect("no GPU device");
         let size = 32;
@@ -3652,5 +3703,83 @@ mod tests {
             .filter(|&&[r, g, b, _]| r == 255 && g.abs_diff(128) <= 1 && b == 0)
             .count();
         assert!(orange > 10, "{orange} grid pixels");
+    }
+
+    /// Voxel geometry that does not fit into the largest buffer is refused
+    /// before anything changes, and the renderer goes on working.
+    #[test]
+    fn geometry_beyond_the_largest_buffer_is_refused() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            geometry::{DiscretePoint, RealTriangle, TriangleChunk},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        // Room for 1398101 vertices of voxel geometry (the smallest limit the
+        // renderer starts with)
+        let mut renderer = WgpuAccelerated::with_max_buffer_size(32 << 20);
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let chunk = |i: i32, triangles: usize| TriangleChunk {
+            index: DiscretePoint {
+                x: i * 16,
+                y: 0,
+                z: 0,
+            },
+            triangles: vec![
+                RealTriangle {
+                    v0: [-1.0, -1.0, 0.0],
+                    v1: [1.0, -1.0, 0.0],
+                    v2: [0.0, 1.0, 0.0],
+                };
+                triangles
+            ],
+        };
+        // Each of these takes a size class of 262144 vertices
+        const BIG: usize = 80_000;
+        renderer.update_geometry_layer(0, (0..3).map(|i| chunk(i, BIG)).collect());
+        renderer.update_geometry_layer(1, (0..2).map(|i| chunk(i, BIG)).collect());
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; 16 * 16 * 4];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            (output, renderer.drawn_chunks())
+        };
+        let before = frame(&mut renderer);
+        assert_eq!(before.1.1, 5);
+
+        // The layers share the buffer. A removal, a chunk that fits and two
+        // that do not: none of it happens.
+        let delta = vec![
+            chunk(0, 0),
+            chunk(8, 1),
+            chunk(9, BIG),
+            chunk(10, BIG),
+            chunk(11, BIG),
+        ];
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.update_geometry_layer(0, delta);
+        }))
+        .expect_err("accepted");
+        let message = refused.downcast_ref::<String>().map(String::as_str);
+        let message = message.or_else(|| refused.downcast_ref::<&str>().copied());
+        assert!(
+            message.is_some_and(|message| message.contains("do not fit")),
+            "{message:?}"
+        );
+        assert!(frame(&mut renderer) == before, "the scene changed");
+
+        // What fits still goes in
+        renderer.update_geometry_layer(0, vec![chunk(8, 1)]);
+        assert_eq!(frame(&mut renderer).1.1, 6);
     }
 }

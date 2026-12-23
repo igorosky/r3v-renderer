@@ -182,6 +182,10 @@ renderer.clear_geometry_layer(1);                         // drop every chunk of
   ones and the total. A layer of opacity 0 counts as hidden.
 - Layers are drawn one after the other, in layer order, with the depth buffer
   shared. They are kept apart by number, not by drawing order.
+- All layers share one vertex buffer, as large as the largest buffer of the GPU
+  at most. A delta that would not fit into it is refused as a whole, with
+  nothing changed: a panic in Rust, `RangeError` in JavaScript, `ValueError` in
+  Python, `R3V_INVALID_ARGUMENT` in C and C++.
 
 Layers also serve to color by something the renderer does not know, such as the
 time a voxel was first seen: put each time bucket into a layer and give each a

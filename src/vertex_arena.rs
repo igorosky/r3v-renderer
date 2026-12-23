@@ -89,6 +89,22 @@ fn class_index(capacity: u32) -> usize {
     (capacity.trailing_zeros() - MIN_CLASS_SHIFT) as usize
 }
 
+/// Vertices the buffer has to hold for a chunk of `count`, its size class.
+fn slots(count: usize) -> u64 {
+    if count == 0 {
+        0
+    } else {
+        (count as u64).max(1 << MIN_CLASS_SHIFT).next_power_of_two()
+    }
+}
+
+/// Most vertices the vertex buffer of `device` can hold.
+fn room(device: &wgpu::Device) -> u64 {
+    let room = buffer_room(device.limits().max_buffer_size, VERTEX_STRIDE);
+    // Offsets are kept in u32
+    (room as u64).min(u64::from(u32::MAX))
+}
+
 impl VertexArena {
     pub fn new(device: &wgpu::Device) -> Self {
         Self {
@@ -250,6 +266,64 @@ impl VertexArena {
         total
     }
 
+    /// Whether the chunks of `layer` can get the vertex counts of `counts`,
+    /// given as `(index, count)`, next to all the other chunks of all layers
+    /// in the largest vertex buffer of the device. Of a chunk listed more than
+    /// once the largest count is taken.
+    pub fn fits(
+        &self,
+        device: &wgpu::Device,
+        layer: u32,
+        counts: &[(DiscretePoint, usize)],
+    ) -> bool {
+        // Fits behind everything there is: nothing to add up
+        if self.fits_behind(device, counts) {
+            return true;
+        }
+        let mut replaced = FxHashMap::<DiscretePoint, u64>::default();
+        for &(index, count) in counts {
+            let most = replaced.entry(index).or_default();
+            *most = (*most).max(slots(count));
+        }
+        // What compaction leaves of the chunks that stay
+        let kept: u64 = self
+            .chunks
+            .iter()
+            .filter(|((of, index), _)| *of != layer || !replaced.contains_key(index))
+            .map(|(_, alloc)| u64::from(size_class(alloc.count)))
+            .sum();
+        kept + replaced.values().sum::<u64>() <= room(device)
+    }
+
+    fn fits_behind(&self, device: &wgpu::Device, counts: &[(DiscretePoint, usize)]) -> bool {
+        let new: u64 = counts.iter().map(|&(_, count)| slots(count)).sum();
+        u64::from(self.high_water) + new <= room(device)
+    }
+
+    /// Gets the arena ready for the `set_chunk` calls that give the chunks of
+    /// `layer` the vertex counts of `counts`. False, with nothing changed, when
+    /// they do not `fits`.
+    pub fn reserve(
+        &mut self,
+        device: &wgpu::Device,
+        layer: u32,
+        counts: &[(DiscretePoint, usize)],
+    ) -> bool {
+        if !self.fits(device, layer, counts) {
+            return false;
+        }
+        // Then `allocate` may have to compact, which keeps every chunk there
+        // is: those about to be replaced go first
+        if !self.fits_behind(device, counts) {
+            for &(index, _) in counts {
+                self.remove_chunk(layer, index);
+            }
+        }
+        true
+    }
+
+    /// The vertices of a chunk, none to remove it. They have to fit, see
+    /// `reserve`.
     pub fn set_chunk(
         &mut self,
         device: &wgpu::Device,
@@ -283,9 +357,8 @@ impl VertexArena {
             self.draw_bounds[alloc.draw_slot] = bounds;
             return;
         }
-        if let Some(alloc) = self.chunks.get(&key) {
-            self.release(alloc.offset, alloc.capacity);
-        }
+        // Gone before `allocate`, which may compact and must not keep it
+        self.remove_chunk(layer, index);
         let capacity = size_class(count);
         let offset = self.allocate(device, queue, capacity);
         queue.write_buffer(
@@ -300,30 +373,19 @@ impl VertexArena {
             first_vertex: offset,
             first_instance: 0,
         };
-        match self.chunks.get_mut(&key) {
-            Some(alloc) => {
-                alloc.offset = offset;
-                alloc.capacity = capacity;
-                alloc.count = count;
-                self.draws[alloc.draw_slot] = args;
-                self.draw_bounds[alloc.draw_slot] = bounds;
-            }
-            None => {
-                self.chunks.insert(
-                    key,
-                    ChunkAlloc {
-                        offset,
-                        capacity,
-                        count,
-                        draw_slot: self.draws.len(),
-                    },
-                );
-                self.layer_chunks[layer as usize] += 1;
-                self.draws.push(args);
-                self.draw_owners.push(key);
-                self.draw_bounds.push(bounds);
-            }
-        }
+        self.chunks.insert(
+            key,
+            ChunkAlloc {
+                offset,
+                capacity,
+                count,
+                draw_slot: self.draws.len(),
+            },
+        );
+        self.layer_chunks[layer as usize] += 1;
+        self.draws.push(args);
+        self.draw_owners.push(key);
+        self.draw_bounds.push(bounds);
     }
 
     pub fn remove_chunk(&mut self, layer: u32, index: DiscretePoint) {
@@ -381,6 +443,10 @@ impl VertexArena {
             self.free_slots -= capacity;
             return offset;
         }
+        // `reserve` made sure it fits once the buffer is compacted
+        if u64::from(self.high_water) + u64::from(capacity) > room(device) {
+            self.compact(device, queue);
+        }
         if (self.high_water + capacity) as usize > self.vertex_capacity {
             self.grow(device, queue, (self.high_water + capacity) as usize);
         }
@@ -399,10 +465,7 @@ impl VertexArena {
     }
 
     fn grow(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, required: usize) {
-        let mut new_capacity = self.vertex_capacity;
-        while new_capacity < required {
-            new_capacity *= 2;
-        }
+        let new_capacity = grown_capacity(self.vertex_capacity, required, room(device) as usize);
         let new_buffer = create_vertex_buffer(device, new_capacity);
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("Vertex Arena Grow Encoder"),
@@ -488,7 +551,10 @@ mod tests {
 
     impl Harness {
         fn new() -> Self {
-            let gpu = TestGpu::new();
+            Self::on(TestGpu::new())
+        }
+
+        fn on(gpu: TestGpu) -> Self {
             let arena = VertexArena::new(&gpu.device);
             Self {
                 gpu,
@@ -524,6 +590,22 @@ mod tests {
         fn remove_in(&mut self, layer: u32, chunk: i32) {
             self.arena.remove_chunk(layer, index(chunk));
             self.expected.remove(&(layer, index(chunk)));
+        }
+
+        /// Sets `(chunk, triangles)` in `layer` as one update, the way the
+        /// renderer applies a delta. False when it is refused.
+        fn apply(&mut self, layer: u32, batch: &[(i32, usize)]) -> bool {
+            let counts: Vec<_> = batch
+                .iter()
+                .map(|&(chunk, triangles)| (index(chunk), 3 * triangles))
+                .collect();
+            if !self.arena.reserve(&self.gpu.device, layer, &counts) {
+                return false;
+            }
+            for &(chunk, triangles) in batch {
+                self.set_in(layer, chunk, 0, triangles);
+            }
+            true
         }
 
         fn clear(&mut self, layer: u32) {
@@ -698,6 +780,122 @@ mod tests {
             harness.set(chunk, 0, triangles);
             harness.finish_and_check();
         }
+    }
+
+    /// A largest buffer of `LIMIT` bytes holds 87381 vertices.
+    const LIMIT: u64 = 2 << 20;
+
+    #[test]
+    fn growth_stops_at_the_largest_buffer_of_the_device() {
+        let mut harness = Harness::on(TestGpu::with_max_buffer_size(LIMIT));
+        // Five times a size class of 16384: doubling on to 131072 vertices
+        // would not fit
+        for chunk in 0..5 {
+            harness.set(chunk, 0, 5_000);
+        }
+        assert!(harness.arena.vertex_buffer().size() <= LIMIT);
+        harness.finish_and_check();
+    }
+
+    /// Five chunks of the size class of 16384 vertices, as many as fit under
+    /// `LIMIT`.
+    fn nearly_full() -> Harness {
+        let mut harness = Harness::on(TestGpu::with_max_buffer_size(LIMIT));
+        for chunk in 0..5 {
+            assert!(harness.apply(0, &[(chunk, 5_000)]));
+        }
+        harness
+    }
+
+    #[test]
+    fn a_batch_that_does_not_fit_is_refused_as_a_whole() {
+        let mut harness = nearly_full();
+        // A removal, a chunk that fits and one that does not
+        let batch = [(0, 0), (7, 1), (8, 5_000), (9, 5_000)];
+        assert!(!harness.apply(0, &batch));
+        harness.finish_and_check();
+        // The layers share the buffer
+        assert!(!harness.apply(1, &[(0, 5_000)]));
+        harness.finish_and_check();
+        assert!(harness.apply(1, &[(0, 1_000)]));
+        harness.finish_and_check();
+    }
+
+    #[test]
+    fn a_batch_fits_with_the_room_of_what_it_removes() {
+        let mut harness = nearly_full();
+        // Two chunks of another size class, and the removal that makes room
+        // for them last
+        assert!(harness.apply(0, &[(5, 1_000), (6, 1_000), (0, 0)]));
+        harness.finish_and_check();
+    }
+
+    #[test]
+    fn room_left_by_chunks_that_shrank_is_used() {
+        let mut harness = nearly_full();
+        // In place: nothing is free, only compacting gives the room back
+        assert!(harness.apply(0, &[(0, 10)]));
+        assert!(harness.apply(0, &[(5, 2_500)]));
+        harness.finish_and_check();
+    }
+
+    #[test]
+    fn a_chunk_grows_into_the_room_of_others_in_the_same_batch() {
+        let mut harness = nearly_full();
+        assert!(!harness.apply(0, &[(0, 6_500)]));
+        assert!(harness.apply(0, &[(0, 6_500), (1, 10), (2, 10)]));
+        harness.finish_and_check();
+    }
+
+    #[test]
+    fn a_chunk_more_than_once_in_a_batch_stays_within_the_buffer() {
+        let mut harness = nearly_full();
+        harness.apply(0, &[(0, 6_500), (0, 10)]);
+        harness.apply(0, &[(1, 10), (1, 6_500), (2, 0), (2, 1_000)]);
+        harness.finish_and_check();
+        assert!(harness.arena.vertex_buffer().size() <= LIMIT);
+    }
+
+    #[test]
+    fn randomized_batches_near_the_limit() {
+        let mut harness = Harness::on(TestGpu::with_max_buffer_size(LIMIT));
+        let room = LIMIT / VERTEX_STRIDE;
+        let mut seed = 1u64;
+        let mut random = move |n: u64| {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+            (seed >> 33) % n
+        };
+        let mut refused = 0;
+        for _ in 0..100 {
+            let layer = random(2) as u32;
+            let mut batch: Vec<(i32, usize)> = Vec::new();
+            for _ in 0..=random(4) {
+                let chunk = random(10) as i32;
+                let triangles = [0, 10, 350, 1_000, 2_500, 5_000][random(6) as usize];
+                if !batch.iter().any(|&(other, _)| other == chunk) {
+                    batch.push((chunk, triangles));
+                }
+            }
+            // What the chunks would take, without any room between them
+            let mut after: HashMap<ChunkKey, u64> = harness
+                .expected
+                .iter()
+                .map(|(&key, vertices)| (key, vertices.len() as u64))
+                .collect();
+            for &(chunk, triangles) in &batch {
+                after.insert((layer, index(chunk)), 3 * triangles as u64);
+            }
+            let taken: u64 = after
+                .values()
+                .filter(|&&count| count > 0)
+                .map(|&count| count.max(64).next_power_of_two())
+                .sum();
+            let accepted = harness.apply(layer, &batch);
+            assert_eq!(accepted, taken <= room, "{taken} of {room}: {batch:?}");
+            refused += u32::from(!accepted);
+            harness.finish_and_check();
+        }
+        assert!((10..90).contains(&refused), "{refused} of 100 refused");
     }
 
     #[test]

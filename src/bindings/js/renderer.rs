@@ -567,25 +567,30 @@ impl JsWgpuRenderer {
     }
 
     /// `Renderer::update_geometry`: replaces the triangles of every chunk in
-    /// `delta`, which can not be used afterwards.
+    /// `delta`, which can not be used afterwards. `RangeError`, with nothing
+    /// changed and the delta not taken, when the chunks would not fit into the
+    /// largest buffer of the GPU.
     pub fn update_geometry(&self, delta: &mut JsGeometryDelta) -> Result<()> {
         self.with(|renderer| {
-            renderer.update_geometry(delta.take()?);
+            renderer.check_geometry(0, delta.chunks()?)?;
+            renderer.update_geometry(delta.take()?)?;
             Ok(())
         })
     }
 
     /// `Renderer::update_geometry_layer`: like `update_geometry` for geometry
     /// layer `layer`, which keeps chunks of its own. Layers are numbered 0 to
-    /// 63, `RangeError` beyond (the delta is not taken then).
+    /// 63, `RangeError` beyond and, as `update_geometry`, when the chunks do
+    /// not fit (the delta is not taken then).
     pub fn update_geometry_layer(
         &self,
         #[wasm_bindgen(unchecked_param_type = "number")] layer: JsValue,
         delta: &mut JsGeometryDelta,
     ) -> Result<()> {
         let layer = index(&layer, &|| "layer".to_owned())?;
-        CheckedRenderer::check_layer(layer)?;
+        let checked_layer = CheckedRenderer::check_layer(layer)?;
         self.with(|renderer| {
+            renderer.check_geometry(checked_layer, delta.chunks()?)?;
             renderer.update_geometry_layer(layer, delta.take()?)?;
             Ok(())
         })

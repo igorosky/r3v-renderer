@@ -346,8 +346,23 @@ impl CheckedRenderer {
         Ok(())
     }
 
-    pub(crate) fn update_geometry(&mut self, delta: Vec<TriangleChunk>) {
+    /// Checks that the chunks of `delta` fit into layer `layer`.
+    pub(crate) fn check_geometry(&self, layer: u32, delta: &[TriangleChunk]) -> Result<()> {
+        self.renderer
+            .check_geometry_room(layer, delta)
+            .map_err(|_| {
+                let triangles: usize = delta.iter().map(|chunk| chunk.triangles.len()).sum();
+                Error::invalid_argument(format!(
+                    "the geometry delta has {triangles} triangles, too many for the largest \
+                 buffer of the GPU next to the chunks there are"
+                ))
+            })
+    }
+
+    pub(crate) fn update_geometry(&mut self, delta: Vec<TriangleChunk>) -> Result<()> {
+        self.check_geometry(0, &delta)?;
         self.renderer.update_geometry(delta);
+        Ok(())
     }
 
     /// `layer` as a geometry layer number, which the renderer asserts on.
@@ -368,8 +383,9 @@ impl CheckedRenderer {
         layer: u64,
         delta: Vec<TriangleChunk>,
     ) -> Result<()> {
-        self.renderer
-            .update_geometry_layer(Self::check_layer(layer)?, delta);
+        let layer = Self::check_layer(layer)?;
+        self.check_geometry(layer, &delta)?;
+        self.renderer.update_geometry_layer(layer, delta);
         Ok(())
     }
 
@@ -847,5 +863,42 @@ mod tests {
             assert_eq!(error.kind, ErrorKind::InvalidArgument, "{}", error.message);
         }
         assert_eq!(renderer.upload_asset(mesh, 1).expect("fits"), [0]);
+    }
+
+    /// Voxel geometry that does not fit into the largest buffer is an error,
+    /// not the panic of the renderer.
+    #[test]
+    fn geometry_that_no_buffer_holds_is_refused() {
+        let _lock = TestGpu::new();
+        let mut renderer = CheckedRenderer::new().expect("no GPU");
+        renderer.renderer = WgpuAccelerated::with_max_buffer_size(32 << 20);
+        // Five of these chunks fit, six do not
+        let delta = |chunks: i32| -> Vec<TriangleChunk> {
+            (0..chunks)
+                .map(|i| TriangleChunk {
+                    index: crate::geometry::DiscretePoint {
+                        x: i * 16,
+                        y: 0,
+                        z: 0,
+                    },
+                    triangles: vec![
+                        RealTriangle {
+                            v0: [0.0; 3],
+                            v1: [1.0, 0.0, 0.0],
+                            v2: [0.0, 1.0, 0.0],
+                        };
+                        80_000
+                    ],
+                })
+                .collect()
+        };
+        let error = renderer.update_geometry(delta(6)).expect_err("accepted");
+        assert_eq!(error.kind, ErrorKind::InvalidArgument, "{}", error.message);
+        assert!(
+            error.message.contains("480000 triangles"),
+            "{}",
+            error.message
+        );
+        renderer.update_geometry(delta(5)).expect("fits");
     }
 }
