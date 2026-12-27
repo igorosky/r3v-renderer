@@ -1318,6 +1318,7 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.update_billboards(0, billboard()),
         () => renderer.remove_billboards(0),
         () => renderer.set_frame_transform("base_link", IDENTITY),
+        () => renderer.frame_done(),
     ].map((call) => throws(call, Error, "still running"));
     await pending;
     await Promise.all(busy);
@@ -1453,6 +1454,19 @@ async function renderer_layer_arguments_are_checked() {
     renderer.clear_geometry_layer(63);
     renderer.update_geometry_layer(63, delta);
     await throws(() => renderer.update_geometry_layer(0, delta), Error, "update_geometry");
+}
+
+async function renderer_frame_done() {
+    const renderer = await makeRenderer(8, 8);
+    const state = new rr.OrbitCamera().get_state(1);
+    // Nothing submitted yet, then a frame on the way.
+    check(await renderer.frame_done() === undefined);
+    await renderer.render(state, new Uint8Array(8 * 8 * 4));
+    check(await renderer.frame_done() === undefined);
+    // The renderer is free at once, not only when the Promise settles.
+    const waiting = renderer.frame_done();
+    renderer.configure(new rr.WgpuRendererConfiguration(16, 16));
+    await waiting;
 }
 
 async function renderer_canvas_checks_arguments() {
@@ -2646,6 +2660,7 @@ const TEST_CASES = [
     renderer_hides_the_environment,
     renderer_layers_are_independent,
     renderer_layer_arguments_are_checked,
+    renderer_frame_done,
     renderer_canvas_checks_arguments,
     urdf_description_reads_everything,
     urdf_data_is_plain,
