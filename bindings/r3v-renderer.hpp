@@ -393,6 +393,8 @@ R3vStatus r3v_wgpu_renderer_configure(R3vWgpuRenderer *renderer,
 
 /// `Renderer::update_geometry`: replaces the triangles of every chunk in
 /// `delta`. Takes ownership of `delta`, which is freed on failure too.
+/// `R3V_INVALID_ARGUMENT`, with nothing changed, when the chunks would not fit
+/// into the largest buffer of the GPU.
 R3vStatus r3v_wgpu_renderer_update_geometry(R3vWgpuRenderer *renderer, R3vGeometryDelta *delta);
 
 /// `Renderer::upload_asset`: uploads a copy of `mesh` with `instances`

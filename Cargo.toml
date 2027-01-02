@@ -10,7 +10,7 @@ authors = ["Igor Zaworski", "Mariusz Rychlicki", "Daria Siewiera"]
 repository = "https://github.com/igorosky/r3v-renderer"
 keywords = ["voxel", "renderer", "wgpu", "urdf", "robotics"]
 categories = ["rendering", "visualization", "science::robotics", "wasm"]
-exclude = ["/.github", "/*.sh"]
+exclude = ["/.github", "/*.sh", "/docker"]
 
 [lib]
 crate-type = ["rlib", "cdylib"]

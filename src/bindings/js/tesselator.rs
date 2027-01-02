@@ -305,7 +305,7 @@ impl JsCpuTesselator {
 pub struct JsGeometryDelta(Option<Vec<TriangleChunk>>);
 
 impl JsGeometryDelta {
-    fn chunks(&self) -> Result<&Vec<TriangleChunk>> {
+    pub(super) fn chunks(&self) -> Result<&Vec<TriangleChunk>> {
         self.0
             .as_ref()
             .ok_or_else(|| error("the delta was passed to WgpuRenderer.update_geometry"))

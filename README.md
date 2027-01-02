@@ -40,11 +40,23 @@ flowchart LR
 - **Incremental tessellation.** The map is split into chunks and only changed
   chunks are rebuilt and uploaded. Optional marching cubes smooths the surface.
 - **Frustum culling.** Chunks outside the camera view are skipped.
+- **Layers.** Voxel geometry in up to 64 layers, each with its own chunks,
+  visibility and optional flat tint (a coarse map next to a fine crop, or one
+  layer per time bucket).
 - **Colormaps.** Voxels are colored by distance from the camera (turbo) or by
   height (hypsometric, continuous or in bands).
 - **Robots and meshes.** URDF robots posed from joint values, STL and OBJ
   meshes, box, cylinder, sphere and capsule primitives, colors and textures.
+  Meshes can be replaced or removed, their GPU memory is used again.
 - **Grids.** Line grids in the world or attached to a robot link.
+- **Line strips.** Paths and outlines as polylines with a color per point and a
+  width in pixels, depth tested or drawn over everything.
+- **Markers.** Thousands of spheres, cubes, cones or arrows with their own
+  positions, sizes, colors and orientations, set in one call.
+- **Billboards.** Camera facing textured rectangles, such as labels from a
+  texture atlas, sized in meters or pixels.
+- **Transparency.** An opacity for meshes, voxel layers, line strips, markers and
+  billboards, blended from the farthest to the nearest.
 - **Runs anywhere wgpu does.** Vulkan, Metal, DX12 or WebGPU, and on the CPU
   with the lavapipe software driver.
 - **Bindings** for C, C++, Python and JavaScript (WebAssembly + WebGPU).
@@ -242,7 +254,7 @@ and grids. See [docs/demo.md](docs/demo.md) for every control.
 | Document | What is inside |
 |---|---|
 | [docs.rs/r3v-renderer](https://docs.rs/r3v-renderer) | Rust API reference |
-| [docs/guide.md](docs/guide.md) | How the pieces work: voxel input, tesselator, renderer settings, meshes, robots, grids, camera |
+| [docs/guide.md](docs/guide.md) | How the pieces work: voxel input, tesselator, renderer settings, layers, meshes, robots, grids, lines, markers, billboards, transparency, camera |
 | [docs/bindings.md](docs/bindings.md) | C, C++, Python and JavaScript details |
 | [docs/demo.md](docs/demo.md) | The demo window and its controls |
 
@@ -259,6 +271,17 @@ cargo doc --no-deps --open  # Rust API reference
 cargo bench --bench frustum_culling
 ```
 
+- Docker: `docker/test.sh <group>` runs `./test.sh <group>` in a dev image
+  (`docker/dev.Dockerfile`: Rust with clippy, rustfmt and the wasm target,
+  wasm-pack, Node.js 24, a C/C++ toolchain, python3 and lavapipe pinned to Mesa
+  24.0.5, as in CI), so only Docker is needed on the host. The image
+  `r3v-renderer-dev` is built on the first run. The working tree is mounted at
+  `/src`, the cargo registry and the build output live in the volumes
+  `r3v-cargo` and `r3v-target`, and the container runs as you.
+  `docker/test.sh core -- --test layers` (or `--lib <name>`, or a test name)
+  runs cargo test alone with the features of the group, `docker/test.sh fmt`
+  checks the formatting and `docker/test.sh shell` opens bash in the
+  container. `docker volume rm r3v-cargo r3v-target` frees the space.
 - Every group needs a GPU. The software Vulkan driver lavapipe
   (`mesa-vulkan-drivers`) is enough.
 - `c` needs a C and C++ compiler, `python` needs `python3`, `js` needs

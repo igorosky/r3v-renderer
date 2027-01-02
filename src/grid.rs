@@ -6,7 +6,11 @@ use std::collections::{BTreeMap, HashMap};
 
 use wgpu::util::DeviceExt;
 
-use crate::{geometry::RealTwist, robot::compose_twists, wgpu_utils::srgb_to_linear};
+use crate::{
+    geometry::RealTwist,
+    robot::compose_twists,
+    wgpu_utils::{destroy_buffer, replace_buffer, srgb_to_linear},
+};
 
 /// A flat grid on the ground: the renderer's world is Y-up.
 pub const DEFAULT_GRID_SIZE: [f32; 3] = [10.0, 0.0, 10.0];
@@ -298,7 +302,13 @@ impl Grids {
             .unwrap_or_else(|| panic!("grid {id} does not exist"))
     }
 
-    pub(crate) fn update(&mut self, device: &wgpu::Device, id: u64, description: GridDescription) {
+    pub(crate) fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        description: GridDescription,
+    ) {
         assert_valid(&description);
         let grid = self.grid_mut(id);
         if grid.description.size == description.size
@@ -307,14 +317,21 @@ impl Grids {
             grid.color = linear_color(description.color);
             grid.description = description;
         } else {
-            *grid = grid_vertex_buffer(device, &description);
+            let old = std::mem::replace(grid, grid_vertex_buffer(device, &description));
+            if let Some(buffer) = old.vertex_buffer {
+                destroy_buffer(queue, buffer);
+            }
         }
     }
 
-    pub(crate) fn remove(&mut self, id: u64) {
-        self.grids
+    pub(crate) fn remove(&mut self, queue: &wgpu::Queue, id: u64) {
+        let grid = self
+            .grids
             .remove(&id)
             .unwrap_or_else(|| panic!("grid {id} does not exist"));
+        if let Some(buffer) = grid.vertex_buffer {
+            destroy_buffer(queue, buffer);
+        }
     }
 
     pub(crate) fn contains(&self, id: u64) -> bool {
@@ -359,7 +376,8 @@ impl Grids {
             while self.instance_capacity < self.instances.len() {
                 self.instance_capacity *= 2;
             }
-            self.instance_buffer = create_grid_instance_buffer(device, self.instance_capacity);
+            let new_buffer = create_grid_instance_buffer(device, self.instance_capacity);
+            replace_buffer(queue, &mut self.instance_buffer, new_buffer);
         }
         if !self.instances.is_empty() {
             queue.write_buffer(

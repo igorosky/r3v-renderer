@@ -2,10 +2,20 @@
 //!
 //! See the [crate docs](crate) for an example.
 
-use std::ops::Range;
+use std::{collections::BTreeMap, ops::Range};
 
 use crate::wgpu_utils::*;
-use crate::{Renderer, camera, geometry, grid, mesh, vertex_arena::VertexArena};
+use crate::{
+    Renderer,
+    billboards::{self, BillboardBatch},
+    camera, geometry, grid, lines, markers, mesh,
+    range_allocator::RangeAllocator,
+    textures::{self, Textures},
+    transparency::{
+        AssetInstance, TransparentDraw, TransparentPass, check_opacity, is_transparent,
+    },
+    vertex_arena::VertexArena,
+};
 
 /// Black
 pub const DEFAULT_BACKGROUND_COLOR: [f32; 3] = [0.0; 3];
@@ -15,6 +25,33 @@ pub const DEFAULT_COLOR_DEPTH_RANGE: f32 = 50.0;
 pub const DEFAULT_HEIGHT_KNEE: f32 = 0.5;
 /// Usual [`TerrainColoring::height_gain`]
 pub const DEFAULT_HEIGHT_GAIN: f32 = 0.35;
+
+/// Number of geometry layers: they are numbered `0..MAX_GEOMETRY_LAYERS`.
+/// Layer 0 is the one `Renderer::update_geometry` fills. The limit lets the
+/// layers shown be one bit each of a mask, and the tints one small uniform
+/// buffer.
+pub const MAX_GEOMETRY_LAYERS: u32 = 64;
+const _: () = assert!(MAX_GEOMETRY_LAYERS == u64::BITS);
+
+/// Most transparent things (asset instances, markers, voxel chunks and line
+/// strips of an opacity below 1, and billboards) that are sorted by distance
+/// for a frame.
+/// Above this, the farthest are drawn unsorted, behind the others. More
+/// transparent markers than this are not sorted one by one but set by set.
+pub const MAX_TRANSPARENT_INSTANCES: usize = 65536;
+
+/// Bytes between the styles of two layers in the uniform buffer they share:
+/// the style of a layer is bound at an offset, which has to be a multiple of
+/// at most 256 (`min_uniform_buffer_offset_alignment`, 256 in the default
+/// limits).
+const LAYER_STYLE_STRIDE: wgpu::BufferAddress = 256;
+/// Where in the style of a layer its opacity is, behind the tint, a
+/// `vec4<f32>`.
+const LAYER_OPACITY_OFFSET: wgpu::BufferAddress =
+    std::mem::size_of::<[f32; 4]>() as wgpu::BufferAddress;
+/// Bytes of the style of one layer: the tint and the opacity, padded to whole
+/// `vec4<f32>`s.
+const LAYER_STYLE_SIZE: wgpu::BufferAddress = 2 * LAYER_OPACITY_OFFSET;
 
 /// Format of the frames `render` returns: BGRA, 8 bit sRGB.
 const OFFSCREEN_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Bgra8UnormSrgb;
@@ -90,6 +127,49 @@ impl Default for TerrainColoring {
     }
 }
 
+fn assert_layer(layer: u32) {
+    assert!(
+        layer < MAX_GEOMETRY_LAYERS,
+        "geometry layer {layer} is not below {MAX_GEOMETRY_LAYERS}"
+    );
+}
+
+fn assert_opacity(opacity: f32) {
+    if let Err(message) = check_opacity(opacity) {
+        panic!("{message}");
+    }
+}
+
+fn assert_valid_line(description: &lines::LineDescription) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
+}
+
+fn assert_valid_markers(description: &markers::MarkersDescription) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
+}
+
+fn assert_valid_billboards(description: &billboards::BillboardsDescription, textures: &Textures) {
+    if let Err(message) = description.validate() {
+        panic!("{message}");
+    }
+    if let Some(texture) = description.texture {
+        assert!(textures.contains(texture), "unknown texture {texture}");
+    }
+}
+
+/// The entry point of the voxel and the asset shader for a pipeline.
+fn fragment_entry_point(transparent: bool) -> &'static str {
+    if transparent {
+        "fs_transparent"
+    } else {
+        "fs_main"
+    }
+}
+
 fn colormap_params(configuration: &WgpuAcceleratedConfiguration) -> ColormapParams {
     let coloring = &configuration.terrain_coloring;
     let origin = if coloring.relative_to_robot {
@@ -112,12 +192,17 @@ struct WgpuAcceleratedState {
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
     pub environment_pipeline: wgpu::RenderPipeline,
+    pub transparent_environment_pipeline: wgpu::RenderPipeline,
     pub asset_pipeline: wgpu::RenderPipeline,
+    pub transparent_asset_pipeline: wgpu::RenderPipeline,
     pub pixel_size: u32,
     pub camera_uniform_buffer: wgpu::Buffer,
     pub camera_bind_group: wgpu::BindGroup,
     pub colormap_buffer: wgpu::Buffer,
     pub colormap_bind_group: wgpu::BindGroup,
+    /// The style of every geometry layer, `LAYER_STYLE_STRIDE` apart
+    pub layer_style_buffer: wgpu::Buffer,
+    pub layer_style_bind_group: wgpu::BindGroup,
     /// What every pipeline draws into: `OFFSCREEN_FORMAT` for `render`, the
     /// surface's sRGB view format for `present`
     pub color_format: wgpu::TextureFormat,
@@ -128,7 +213,7 @@ struct RenderTargets {
     height: u32,
     render_texture: wgpu::Texture,
     render_texture_view: wgpu::TextureView,
-    _depth_texture: wgpu::Texture,
+    depth_texture: wgpu::Texture,
     depth_texture_view: wgpu::TextureView,
     output_buffers: [wgpu::Buffer; 2],
     padded_bytes_per_row: u32,
@@ -211,19 +296,24 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
         }
     }
 
-    fn len(&self) -> usize {
-        self.values.len()
+    /// Sets the instances in `slots` to `value`, making room for them.
+    fn fill(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, slots: Range<usize>, value: T) {
+        if slots.end > self.capacity {
+            let room = buffer_room(device.limits().max_buffer_size, Self::STRIDE);
+            self.capacity = grown_capacity(self.capacity, slots.end, room);
+            let new_buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
+            replace_buffer(queue, &mut self.buffer, new_buffer);
+        }
+        if slots.end > self.values.len() {
+            self.values.resize(slots.end, value);
+        }
+        self.values[slots].fill(value);
+        self.dirty = true;
     }
 
-    fn extend(&mut self, device: &wgpu::Device, value: T, count: usize) {
-        let required = self.values.len() + count;
-        if required > self.capacity {
-            while self.capacity < required {
-                self.capacity *= 2;
-            }
-            self.buffer = create_instance_buffer::<T>(device, self.label, self.capacity);
-        }
-        self.values.extend(std::iter::repeat_n(value, count));
+    /// Keeps the slots in `kept` only, moved together in that order.
+    fn compact(&mut self, kept: &[Range<usize>]) {
+        self.values = gather(&self.values, kept);
         self.dirty = true;
     }
 
@@ -245,24 +335,62 @@ impl<T: bytemuck::Pod + PartialEq> InstanceData<T> {
     }
 }
 
+/// The values in `slots`, one range after the other.
+fn gather<T: Copy>(values: &[T], slots: &[Range<usize>]) -> Vec<T> {
+    slots
+        .iter()
+        .flat_map(|slots| &values[slots.clone()])
+        .copied()
+        .collect()
+}
+
+impl Asset {
+    fn slots(&self) -> Range<usize> {
+        self.first_instance as usize..(self.first_instance + self.instance_count) as usize
+    }
+
+    fn vertices(&self) -> Range<u32> {
+        self.vertex_offset..self.vertex_offset + self.vertex_count
+    }
+}
+
+/// The meshes and their instances. An instance id is never used again, the
+/// room in the buffers is: a removed asset's vertex range and instance slots
+/// go to later ones.
 struct Assets {
     vertex_buffer: wgpu::Buffer,
     vertex_capacity: usize,
-    vertex_count: usize,
+    vertex_ranges: RangeAllocator,
+    instance_slots: RangeAllocator,
+    // By instance slot
     transforms: InstanceData<geometry::RealTwist>,
     colors: InstanceData<[f32; 3]>,
     visible: Vec<bool>,
+    opacities: Vec<f32>,
     textures: Vec<usize>,
-    texture_bind_groups: Vec<wgpu::BindGroup>,
-    texture_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
-    assets: Vec<Asset>,
+    /// The textures `textures` names
+    texture_store: Textures,
+    /// By the id of the first instance, the others follow it
+    assets: BTreeMap<u64, Asset>,
+    /// The id of the first instance of the next upload
+    next_id: u64,
 }
 
-fn draw_runs(visible: &[bool], textures: &[usize], first: u32) -> Vec<(Range<u32>, usize)> {
+/// The opaque instances that are visible, numbered from `first` on, as ranges
+/// of the same texture.
+fn draw_runs(
+    visible: &[bool],
+    opacities: &[f32],
+    textures: &[usize],
+    first: u32,
+) -> Vec<(Range<u32>, usize)> {
     let mut runs: Vec<(Range<u32>, usize)> = Vec::new();
-    for (instance, (&visible, &texture)) in (first..).zip(visible.iter().zip(textures)) {
-        if !visible {
+    let shown = visible
+        .iter()
+        .zip(opacities)
+        .map(|(&visible, &opacity)| visible && opacity >= 1.0);
+    for (instance, (shown, &texture)) in (first..).zip(shown.zip(textures)) {
+        if !shown {
             continue;
         }
         match runs.last_mut() {
@@ -346,30 +474,6 @@ fn create_asset_vertex_buffer(device: &wgpu::Device, capacity: usize) -> wgpu::B
     })
 }
 
-fn create_texture_layout(device: &wgpu::Device) -> wgpu::BindGroupLayout {
-    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-        label: Some("Asset Texture Bind Group Layout"),
-        entries: &[
-            wgpu::BindGroupLayoutEntry {
-                binding: 0,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Texture {
-                    sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                    view_dimension: wgpu::TextureViewDimension::D2,
-                    multisampled: false,
-                },
-                count: None,
-            },
-            wgpu::BindGroupLayoutEntry {
-                binding: 1,
-                visibility: wgpu::ShaderStages::FRAGMENT,
-                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                count: None,
-            },
-        ],
-    })
-}
-
 fn create_instance_buffer<T>(
     device: &wgpu::Device,
     label: &'static str,
@@ -377,157 +481,312 @@ fn create_instance_buffer<T>(
 ) -> wgpu::Buffer {
     device.create_buffer(&wgpu::BufferDescriptor {
         label: Some(label),
-        size: (capacity * std::mem::size_of::<T>()) as wgpu::BufferAddress,
+        size: capacity as wgpu::BufferAddress * std::mem::size_of::<T>() as wgpu::BufferAddress,
         usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
         mapped_at_creation: false,
     })
 }
 
+/// What more meshes or instances do not fit into.
+#[cfg(any(
+    test,
+    feature = "c",
+    feature = "cpp",
+    feature = "python",
+    feature = "js"
+))]
+#[derive(Debug, PartialEq)]
+pub(crate) enum NoRoom {
+    Vertices,
+    Instances,
+}
+
 impl Assets {
+    #[cfg(any(
+        test,
+        feature = "c",
+        feature = "cpp",
+        feature = "python",
+        feature = "js"
+    ))]
+    fn check_room(
+        &self,
+        replaced: Option<u64>,
+        vertices: u64,
+        instances: u64,
+        max_bytes: u64,
+    ) -> Result<(), NoRoom> {
+        let fits = |ranges: &RangeAllocator, released, more: u64, stride| {
+            // Offsets are kept in u32
+            let room = buffer_room(max_bytes, stride).min(u32::MAX as usize);
+            u32::try_from(more).is_ok_and(|more| ranges.end_after(released, more) <= room as u64)
+        };
+        let released = replaced.map_or((0, 0), |id| {
+            let (_, asset) = self.expect(id);
+            (asset.vertex_offset, asset.vertex_count)
+        });
+        // An upload without instances keeps nothing, its mesh needs no room
+        let kept = replaced.is_some() || instances > 0;
+        if kept && !fits(&self.vertex_ranges, released, vertices, ASSET_VERTEX_STRIDE) {
+            return Err(NoRoom::Vertices);
+        }
+        // The widest of the instance buffers
+        let stride = InstanceData::<geometry::RealTwist>::STRIDE;
+        if !fits(&self.instance_slots, (0, 0), instances, stride) {
+            return Err(NoRoom::Instances);
+        }
+        Ok(())
+    }
+
     fn new(device: &wgpu::Device, queue: &wgpu::Queue) -> Self {
-        let mut assets = Self {
+        Self {
             vertex_buffer: create_asset_vertex_buffer(device, INITIAL_ASSET_VERTEX_CAPACITY),
             vertex_capacity: INITIAL_ASSET_VERTEX_CAPACITY,
-            vertex_count: 0,
+            vertex_ranges: RangeAllocator::default(),
+            instance_slots: RangeAllocator::default(),
             transforms: InstanceData::new(device, "Asset Transform Buffer"),
             colors: InstanceData::new(device, "Asset Color Buffer"),
             visible: Vec::new(),
+            opacities: Vec::new(),
             textures: Vec::new(),
-            texture_bind_groups: Vec::new(),
-            texture_layout: create_texture_layout(device),
-            sampler: device.create_sampler(&wgpu::SamplerDescriptor {
-                label: Some("Asset Texture Sampler"),
-                address_mode_u: wgpu::AddressMode::Repeat,
-                address_mode_v: wgpu::AddressMode::Repeat,
-                mag_filter: wgpu::FilterMode::Linear,
-                min_filter: wgpu::FilterMode::Linear,
-                ..Default::default()
-            }),
-            assets: Vec::new(),
-        };
-        assets.upload_texture(device, queue, 1, 1, &[255; 4]);
-        assets
-    }
-
-    fn upload_texture(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-    ) -> usize {
-        assert_eq!(
-            rgba.len(),
-            (width * height * 4) as usize,
-            "texture data is not {width}x{height} RGBA8"
-        );
-        let size = wgpu::Extent3d {
-            width,
-            height,
-            depth_or_array_layers: 1,
-        };
-        let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("Asset Texture"),
-            size,
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8UnormSrgb,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            texture.as_image_copy(),
-            rgba,
-            wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(width * 4),
-                rows_per_image: None,
-            },
-            size,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.texture_bind_groups
-            .push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Asset Texture Bind Group"),
-                layout: &self.texture_layout,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: wgpu::BindingResource::TextureView(&view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::Sampler(&self.sampler),
-                    },
-                ],
-            }));
-        self.texture_bind_groups.len() - 1
+            texture_store: Textures::new(device, queue),
+            assets: BTreeMap::new(),
+            next_id: 0,
+        }
     }
 
     fn is_empty(&self) -> bool {
         self.assets.is_empty()
     }
 
+    /// Takes room for `vertices` and writes them there. Returns where.
+    fn write_vertices(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        vertices: &[AssetVertex],
+    ) -> u32 {
+        let used = self.vertex_ranges.end();
+        let offset = self.vertex_ranges.allocate(vertices.len() as u32);
+        self.reserve_vertices(device, queue, used);
+        queue.write_buffer(
+            &self.vertex_buffer,
+            offset as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+            bytemuck::cast_slice(vertices),
+        );
+        offset
+    }
+
+    /// Returns the id of the first instance. Without instances nothing is
+    /// kept: there would be no id to remove the mesh with.
     fn upload(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
         vertices: &[AssetVertex],
         instances: usize,
-    ) -> usize {
-        self.reserve_vertices(device, queue, vertices.len());
-        queue.write_buffer(
-            &self.vertex_buffer,
-            self.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
-            bytemuck::cast_slice(vertices),
-        );
-        let first_instance = self.transforms.len();
-        self.transforms
-            .extend(device, geometry::RealTwist::identity(), instances);
-        self.colors.extend(device, DEFAULT_ASSET_COLOR, instances);
-        self.visible.extend(std::iter::repeat_n(true, instances));
-        self.textures.extend(std::iter::repeat_n(0, instances));
-        self.assets.push(Asset {
-            vertex_offset: self.vertex_count as u32,
+    ) -> u64 {
+        let first_id = self.next_id;
+        if instances == 0 {
+            return first_id;
+        }
+        self.next_id += instances as u64;
+        let vertex_offset = self.write_vertices(device, queue, vertices);
+        let first_instance = self.instance_slots.allocate(instances as u32);
+        let asset = Asset {
+            vertex_offset,
             vertex_count: vertices.len() as u32,
-            first_instance: first_instance as u32,
+            first_instance,
             instance_count: instances as u32,
-        });
-        self.vertex_count += vertices.len();
-        first_instance
-    }
-
-    fn set_transform(&mut self, instance: usize, transform: geometry::RealTwist) {
-        self.transforms.set(instance, transform);
-    }
-
-    fn set_color(&mut self, instance: usize, color: [f32; 3]) {
-        self.colors.set(instance, color);
-    }
-
-    fn set_visible(&mut self, instance: usize, visible: bool) {
-        self.visible[instance] = visible;
-    }
-
-    fn set_texture(&mut self, instance: usize, texture: Option<usize>) {
-        let texture = texture.unwrap_or(0);
-        assert!(
-            texture < self.texture_bind_groups.len(),
-            "unknown texture {texture}"
+        };
+        let slots = asset.slots();
+        self.transforms.fill(
+            device,
+            queue,
+            slots.clone(),
+            geometry::RealTwist::identity(),
         );
-        self.textures[instance] = texture;
+        self.colors
+            .fill(device, queue, slots.clone(), DEFAULT_ASSET_COLOR);
+        if slots.end > self.visible.len() {
+            self.visible.resize(slots.end, true);
+            self.opacities.resize(slots.end, 1.0);
+            self.textures.resize(slots.end, textures::NO_TEXTURE);
+        }
+        self.visible[slots.clone()].fill(true);
+        self.opacities[slots.clone()].fill(1.0);
+        self.textures[slots].fill(textures::NO_TEXTURE);
+        self.assets.insert(first_id, asset);
+        first_id
+    }
+
+    /// The asset of the instance `id`, and the id of its first instance.
+    fn find(&self, id: u64) -> Option<(u64, &Asset)> {
+        self.assets
+            .range(..=id)
+            .next_back()
+            .filter(|&(&first_id, asset)| id - first_id < u64::from(asset.instance_count))
+            .map(|(&first_id, asset)| (first_id, asset))
+    }
+
+    /// As `find`, for an instance that has to exist.
+    fn expect(&self, id: u64) -> (u64, &Asset) {
+        self.find(id)
+            .unwrap_or_else(|| panic!("asset instance {id} does not exist"))
+    }
+
+    /// Where the instance `id` is in the instance buffers.
+    fn slot(&self, id: u64) -> usize {
+        let (first_id, asset) = self.expect(id);
+        asset.first_instance as usize + (id - first_id) as usize
+    }
+
+    fn remove(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, id: u64) {
+        let (first_id, _) = self.expect(id);
+        let asset = self.assets.remove(&first_id).expect("found above");
+        self.vertex_ranges
+            .release(asset.vertex_offset, asset.vertex_count);
+        self.instance_slots
+            .release(asset.first_instance, asset.instance_count);
+        self.compact_fragmented(device, queue);
+    }
+
+    /// Replaces the vertices of the asset of the instance `id`.
+    fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        id: u64,
+        vertices: &[AssetVertex],
+    ) {
+        let (first_id, asset) = self.expect(id);
+        let (old_offset, old_count) = (asset.vertex_offset, asset.vertex_count);
+        self.vertex_ranges.release(old_offset, old_count);
+        let vertex_offset = self.write_vertices(device, queue, vertices);
+        let asset = self.assets.get_mut(&first_id).expect("found above");
+        asset.vertex_offset = vertex_offset;
+        asset.vertex_count = vertices.len() as u32;
+        self.compact_fragmented(device, queue);
+    }
+
+    /// Moves the vertices or the instances together once more than half of the
+    /// room they are spread over is free.
+    fn compact_fragmented(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        if self.vertex_ranges.is_fragmented() {
+            self.compact_vertices(device, queue);
+        }
+        if self.instance_slots.is_fragmented() {
+            self.compact_instances();
+        }
+    }
+
+    fn compact_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue) {
+        let new_buffer = create_asset_vertex_buffer(device, self.vertex_capacity);
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("Asset Vertex Buffer Compact Encoder"),
+        });
+        let mut used = 0;
+        for asset in self.assets.values_mut() {
+            encoder.copy_buffer_to_buffer(
+                &self.vertex_buffer,
+                asset.vertex_offset as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                &new_buffer,
+                used as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                asset.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+            );
+            asset.vertex_offset = used;
+            used += asset.vertex_count;
+        }
+        queue.submit(Some(encoder.finish()));
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
+        self.vertex_ranges.reset(used);
+    }
+
+    fn compact_instances(&mut self) {
+        let kept: Vec<Range<usize>> = self.assets.values().map(Asset::slots).collect();
+        self.transforms.compact(&kept);
+        self.colors.compact(&kept);
+        self.visible = gather(&self.visible, &kept);
+        self.opacities = gather(&self.opacities, &kept);
+        self.textures = gather(&self.textures, &kept);
+        let mut used = 0;
+        for asset in self.assets.values_mut() {
+            asset.first_instance = used;
+            used += asset.instance_count;
+        }
+        self.instance_slots.reset(used);
+    }
+
+    fn set_transform(&mut self, id: u64, transform: geometry::RealTwist) {
+        let slot = self.slot(id);
+        self.transforms.set(slot, transform);
+    }
+
+    fn set_color(&mut self, id: u64, color: [f32; 3]) {
+        let slot = self.slot(id);
+        self.colors.set(slot, color);
+    }
+
+    fn set_visible(&mut self, id: u64, visible: bool) {
+        let slot = self.slot(id);
+        self.visible[slot] = visible;
+    }
+
+    fn set_opacity(&mut self, id: u64, opacity: f32) {
+        let slot = self.slot(id);
+        self.opacities[slot] = opacity;
+    }
+
+    fn set_texture(&mut self, id: u64, texture: Option<usize>) {
+        let slot = self.slot(id);
+        if let Some(texture) = texture {
+            assert!(
+                self.texture_store.contains(texture),
+                "unknown texture {texture}"
+            );
+        }
+        self.textures[slot] = texture.unwrap_or(textures::NO_TEXTURE);
+    }
+
+    /// Frees a texture, the instances that have it are left without one.
+    fn remove_texture(&mut self, queue: &wgpu::Queue, texture: usize) {
+        self.texture_store.remove(queue, texture);
+        for of_instance in &mut self.textures {
+            if *of_instance == texture {
+                *of_instance = textures::NO_TEXTURE;
+            }
+        }
     }
 
     fn draw_runs(&self, asset: &Asset) -> Vec<(Range<u32>, usize)> {
-        let instances =
-            asset.first_instance as usize..(asset.first_instance + asset.instance_count) as usize;
         draw_runs(
-            &self.visible[instances.clone()],
-            &self.textures[instances],
+            &self.visible[asset.slots()],
+            &self.opacities[asset.slots()],
+            &self.textures[asset.slots()],
             asset.first_instance,
         )
+    }
+
+    /// The assets that have triangles to draw.
+    fn drawable(&self) -> impl Iterator<Item = &Asset> {
+        self.assets.values().filter(|asset| asset.vertex_count > 0)
+    }
+
+    /// Adds the visible transparent instances to `pass`.
+    fn add_transparent(&self, pass: &mut TransparentPass) {
+        for asset in self.drawable() {
+            for slot in asset.slots() {
+                if !self.visible[slot] || !is_transparent(self.opacities[slot]) {
+                    continue;
+                }
+                let instance = AssetInstance {
+                    transform: self.transforms.values[slot],
+                    color: self.colors.values[slot],
+                    opacity: self.opacities[slot],
+                };
+                pass.add_asset(asset.vertices(), self.textures[slot], instance);
+            }
+        }
     }
 
     fn flush_instances(&mut self, queue: &wgpu::Queue) {
@@ -535,17 +794,17 @@ impl Assets {
         self.colors.flush(queue);
     }
 
-    fn reserve_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, additional: usize) {
-        let required = self.vertex_count + additional;
+    /// Grows the vertex buffer to hold everything taken, keeping the first
+    /// `used` vertices.
+    fn reserve_vertices(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, used: u32) {
+        let required = self.vertex_ranges.end() as usize;
         if required <= self.vertex_capacity {
             return;
         }
-        let mut new_capacity = self.vertex_capacity;
-        while new_capacity < required {
-            new_capacity *= 2;
-        }
+        let room = buffer_room(device.limits().max_buffer_size, ASSET_VERTEX_STRIDE);
+        let new_capacity = grown_capacity(self.vertex_capacity, required, room);
         let new_buffer = create_asset_vertex_buffer(device, new_capacity);
-        if self.vertex_count > 0 {
+        if used > 0 {
             let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
                 label: Some("Asset Vertex Buffer Grow Encoder"),
             });
@@ -554,13 +813,21 @@ impl Assets {
                 0,
                 &new_buffer,
                 0,
-                self.vertex_count as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
+                used as wgpu::BufferAddress * ASSET_VERTEX_STRIDE,
             );
             queue.submit(Some(encoder.finish()));
         }
-        self.vertex_buffer = new_buffer;
+        replace_buffer(queue, &mut self.vertex_buffer, new_buffer);
         self.vertex_capacity = new_capacity;
     }
+}
+
+/// The vertices each chunk of `delta` has, as `(index, count)`.
+fn vertex_counts(delta: &[geometry::TriangleChunk]) -> Vec<(geometry::DiscretePoint, usize)> {
+    delta
+        .iter()
+        .map(|chunk| (chunk.index, 3 * chunk.triangles.len()))
+        .collect()
 }
 
 /// Renderer running on the GPU through wgpu.
@@ -579,10 +846,18 @@ pub struct WgpuAccelerated {
     vertex_arena: VertexArena,
     assets: Assets,
     grids: grid::Grids,
+    lines: lines::LineBatch,
+    markers: markers::MarkerBatch,
+    billboards: BillboardBatch,
+    /// What the frame draws blended, set by `prepare_frame`
+    transparent: TransparentPass,
     frame_index: usize,
     frustum_culling: bool,
     drawn_chunks: u32,
     environment_visible: bool,
+    /// The geometry layers shown, a bit each
+    visible_layers: u64,
+    layer_opacities: [f32; MAX_GEOMETRY_LAYERS as usize],
 }
 
 impl WgpuAccelerated {
@@ -597,14 +872,114 @@ impl WgpuAccelerated {
         self.frustum_culling
     }
 
-    /// Voxel chunks drawn in the last frame, and all there are.
+    /// `(drawn, total)` of the last frame: the chunks of the visible geometry
+    /// layers that were in view, and all of them. The chunks of hidden layers
+    /// and of layers of opacity 0 count in neither.
     pub fn drawn_chunks(&self) -> (u32, u32) {
-        (self.drawn_chunks, self.vertex_arena.draw_count())
+        (
+            self.drawn_chunks,
+            self.vertex_arena
+                .chunk_count(self.layers_shown(|opacity| opacity > 0.0)),
+        )
+    }
+
+    /// The layers that are not hidden and of an opacity `wanted` takes, a bit
+    /// each.
+    fn layers_shown(&self, wanted: impl Fn(f32) -> bool) -> u64 {
+        self.layer_opacities
+            .iter()
+            .enumerate()
+            .filter(|&(_, &opacity)| wanted(opacity))
+            .fold(0, |layers, (layer, _)| layers | 1 << layer)
+            & self.visible_layers
     }
 
     /// Whether `grid_id` was returned by `create_grid` and not removed since.
     pub fn has_grid(&self, grid_id: u64) -> bool {
         self.grids.contains(grid_id)
+    }
+
+    /// Whether `line_id` was returned by `create_line_strip` and not removed
+    /// since.
+    pub fn has_line_strip(&self, line_id: u64) -> bool {
+        self.lines.contains(line_id)
+    }
+
+    /// Whether `markers_id` was returned by `create_markers` and not removed
+    /// since.
+    pub fn has_markers(&self, markers_id: u64) -> bool {
+        self.markers.contains(markers_id)
+    }
+
+    /// Whether `billboards_id` was returned by `create_billboards` and not
+    /// removed since.
+    pub fn has_billboards(&self, billboards_id: u64) -> bool {
+        self.billboards.contains(billboards_id)
+    }
+
+    /// Whether `texture_id` was returned by `upload_texture` and not removed
+    /// since.
+    pub fn has_texture(&self, texture_id: usize) -> bool {
+        self.assets.texture_store.contains(texture_id)
+    }
+
+    /// Width and height of a texture there is.
+    #[cfg(feature = "js")]
+    pub(crate) fn texture_size(&self, texture_id: usize) -> Option<(u32, u32)> {
+        self.assets.texture_store.size(texture_id)
+    }
+
+    /// The longest side of a texture the device takes.
+    #[cfg(feature = "js")]
+    pub(crate) fn max_texture_side(&self) -> u32 {
+        self.state.device.limits().max_texture_dimension_2d
+    }
+
+    /// Whether `instance_id` was returned by `upload_asset` and its asset not
+    /// removed since.
+    pub fn has_asset_instance(&self, instance_id: u64) -> bool {
+        self.assets.find(instance_id).is_some()
+    }
+
+    /// Instances of all assets, removed ones not counted.
+    pub fn asset_instance_count(&self) -> u64 {
+        u64::from(self.assets.instance_slots.taken())
+    }
+
+    #[cfg(all(test, any(feature = "c", feature = "cpp", feature = "python")))]
+    pub(crate) fn max_buffer_size(&self) -> u64 {
+        self.state.device.limits().max_buffer_size
+    }
+
+    /// Whether `vertices` more vertices, in place of those of the asset of
+    /// `replaced`, and `instances` more instances fit into the largest buffer
+    /// of the device.
+    #[cfg(any(feature = "c", feature = "cpp", feature = "python", feature = "js"))]
+    pub(crate) fn check_asset_room(
+        &self,
+        replaced: Option<u64>,
+        vertices: u64,
+        instances: u64,
+    ) -> Result<(), NoRoom> {
+        let max_bytes = self.state.device.limits().max_buffer_size;
+        self.assets
+            .check_room(replaced, vertices, instances, max_bytes)
+    }
+
+    /// Whether the chunks of `delta` fit into `layer`, next to the chunks of
+    /// all layers, into the largest buffer of the device.
+    #[cfg(any(feature = "c", feature = "cpp", feature = "python", feature = "js"))]
+    pub(crate) fn check_geometry_room(
+        &self,
+        layer: u32,
+        delta: &[geometry::TriangleChunk],
+    ) -> Result<(), NoRoom> {
+        let counts = vertex_counts(delta);
+        if self.vertex_arena.fits(&self.state.device, layer, &counts) {
+            Ok(())
+        } else {
+            Err(NoRoom::Vertices)
+        }
     }
 
     /// Hides or shows the voxel geometry. It is kept while hidden, and
@@ -638,7 +1013,20 @@ impl WgpuAccelerated {
             .request_adapter(&wgpu::RequestAdapterOptions::default())
             .await
             .ok()?;
-        Self::from_adapter(&adapter, OFFSCREEN_FORMAT).await
+        let max_buffer_size = adapter.limits().max_buffer_size;
+        Self::from_adapter(&adapter, OFFSCREEN_FORMAT, max_buffer_size).await
+    }
+
+    /// A renderer whose largest buffer is `max_bytes`, to test what does not
+    /// fit.
+    #[cfg(test)]
+    pub(crate) fn with_max_buffer_size(max_bytes: u64) -> Self {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions::default()))
+                .expect("no wgpu adapter available");
+        pollster::block_on(Self::from_adapter(&adapter, OFFSCREEN_FORMAT, max_bytes))
+            .expect("no GPU device")
     }
 
     /// A renderer drawing into `target` (e.g. a canvas on the web) with
@@ -691,7 +1079,8 @@ impl WgpuAccelerated {
                 vec![view_format]
             },
         };
-        let mut renderer = Self::from_adapter(&adapter, view_format)
+        let max_buffer_size = adapter.limits().max_buffer_size;
+        let mut renderer = Self::from_adapter(&adapter, view_format, max_buffer_size)
             .await
             .ok_or_else(|| anyhow::anyhow!("no GPU device is available for the surface"))?;
         renderer.surface = Some(SurfaceTargets {
@@ -703,13 +1092,15 @@ impl WgpuAccelerated {
         Ok(renderer)
     }
 
-    /// A renderer on a device of `adapter`, drawing in `color_format`.
+    /// A renderer on a device of `adapter` with buffers of up to
+    /// `max_buffer_size` bytes, drawing in `color_format`.
     async fn from_adapter(
         adapter: &wgpu::Adapter,
         color_format: wgpu::TextureFormat,
+        max_buffer_size: u64,
     ) -> Option<Self> {
         let required_limits = wgpu::Limits {
-            max_buffer_size: adapter.limits().max_buffer_size,
+            max_buffer_size,
             ..Default::default()
         };
         let (device, queue) = adapter
@@ -775,12 +1166,49 @@ impl WgpuAccelerated {
             }],
         });
 
+        // Geometry layer styles
+        let layer_style_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("Layer Style Buffer"),
+            size: LAYER_STYLE_STRIDE * MAX_GEOMETRY_LAYERS as wgpu::BufferAddress,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            // Zeroed: every layer uses the colormap. The opacities are read
+            // only of transparent layers, after they were written.
+            mapped_at_creation: false,
+        });
+        let layer_style_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("Layer Style Bind Group Layout"),
+                entries: &[wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: true,
+                        min_binding_size: wgpu::BufferSize::new(LAYER_STYLE_SIZE),
+                    },
+                    count: None,
+                }],
+            });
+        let layer_style_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Layer Style Bind Group"),
+            layout: &layer_style_bind_group_layout,
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+                    buffer: &layer_style_buffer,
+                    offset: 0,
+                    size: wgpu::BufferSize::new(LAYER_STYLE_SIZE),
+                }),
+            }],
+        });
+
         let environment_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Environment Pipeline Layout"),
                 bind_group_layouts: &[
                     Some(&camera_bind_group_layout),
                     Some(&colormap_bind_group_layout),
+                    Some(&layer_style_bind_group_layout),
                 ],
                 immediate_size: 0,
             });
@@ -792,50 +1220,56 @@ impl WgpuAccelerated {
         });
 
         // Environment pipeline
-        let environment_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Environment Render Pipeline"),
-            layout: Some(&environment_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &environment_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[Some(BASIC_VERTEX_BUFFER_LAYOUT)],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &environment_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            primitive: wgpu::PrimitiveState {
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
-            }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        let environment_pipeline = |transparent| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "Transparent Environment Render Pipeline"
+                } else {
+                    "Environment Render Pipeline"
+                }),
+                layout: Some(&environment_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &environment_shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &[Some(BASIC_VERTEX_BUFFER_LAYOUT)],
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &environment_shader,
+                    entry_point: Some(fragment_entry_point(transparent)),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[color_target(color_format, transparent)],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: depth_state(transparent),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
         let vertex_arena = VertexArena::new(&device);
         let assets = Assets::new(&device, &queue);
         let grids = grid::Grids::new(&device, &camera_bind_group_layout, color_format);
+        let lines = lines::LineBatch::new(&device, &camera_bind_group_layout, color_format);
+        let markers = markers::MarkerBatch::new(&device, &camera_bind_group_layout, color_format);
+        let billboards = BillboardBatch::new(
+            &device,
+            &camera_bind_group_layout,
+            assets.texture_store.layout(),
+            lines.viewport_buffer(),
+            color_format,
+        );
+        let transparent = TransparentPass::new(device.limits().max_buffer_size);
         let asset_pipeline_layout =
             device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
                 label: Some("Asset Pipeline Layout"),
                 bind_group_layouts: &[
                     Some(&camera_bind_group_layout),
-                    Some(&assets.texture_layout),
+                    Some(assets.texture_store.layout()),
                 ],
                 immediate_size: 0,
             });
@@ -846,76 +1280,100 @@ impl WgpuAccelerated {
             source: wgpu::ShaderSource::Wgsl(include_str!("shaders/model.wgsl").into()),
         });
 
-        // Asset pipeline
-        let asset_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("Asset Render Pipeline"),
-            layout: Some(&asset_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &asset_shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &[
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: ASSET_VERTEX_STRIDE,
-                        step_mode: wgpu::VertexStepMode::Vertex,
-                        attributes: &wgpu::vertex_attr_array![
-                            0 => Float32x3,
-                            1 => Float32x3,
-                            2 => Float32x2,
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: InstanceData::<geometry::RealTwist>::STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![
-                            3 => Float32x3, // linear.x, linear.y, linear.z
-                            4 => Float32x4, // rotational.x, rotational.y, rotational.z, rotational.w
-                        ],
-                    }),
-                    Some(wgpu::VertexBufferLayout {
-                        array_stride: InstanceData::<[f32; 3]>::STRIDE,
-                        step_mode: wgpu::VertexStepMode::Instance,
-                        attributes: &wgpu::vertex_attr_array![5 => Float32x3],
-                    }),
+        // Asset pipelines
+        let vertex_layout = wgpu::VertexBufferLayout {
+            array_stride: ASSET_VERTEX_STRIDE,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![
+                0 => Float32x3,
+                1 => Float32x3,
+                2 => Float32x2,
+            ],
+        };
+        let opaque_buffers = [
+            Some(vertex_layout.clone()),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: InstanceData::<geometry::RealTwist>::STRIDE,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    3 => Float32x3, // linear.x, linear.y, linear.z
+                    4 => Float32x4, // rotational.x, rotational.y, rotational.z, rotational.w
                 ],
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &asset_shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
             }),
-            primitive: wgpu::PrimitiveState {
-                front_face: wgpu::FrontFace::Ccw,
-                cull_mode: Some(wgpu::Face::Back),
-                ..Default::default()
-            },
-            depth_stencil: Some(wgpu::DepthStencilState {
-                format: wgpu::TextureFormat::Depth32Float,
-                depth_write_enabled: Some(true),
-                depth_compare: Some(wgpu::CompareFunction::Less),
-                stencil: wgpu::StencilState::default(),
-                bias: wgpu::DepthBiasState::default(),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: InstanceData::<[f32; 3]>::STRIDE,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![5 => Float32x3],
             }),
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
+        ];
+        // The same in one buffer, in the order they are drawn
+        let transparent_buffers = [
+            Some(vertex_layout),
+            Some(wgpu::VertexBufferLayout {
+                array_stride: std::mem::size_of::<AssetInstance>() as wgpu::BufferAddress,
+                step_mode: wgpu::VertexStepMode::Instance,
+                attributes: &wgpu::vertex_attr_array![
+                    3 => Float32x3,
+                    4 => Float32x4,
+                    5 => Float32x3,
+                    6 => Float32, // opacity
+                ],
+            }),
+        ];
+        let asset_pipeline = |transparent| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(if transparent {
+                    "Transparent Asset Render Pipeline"
+                } else {
+                    "Asset Render Pipeline"
+                }),
+                layout: Some(&asset_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &asset_shader,
+                    entry_point: Some(if transparent {
+                        "vs_transparent"
+                    } else {
+                        "vs_main"
+                    }),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: if transparent {
+                        &transparent_buffers
+                    } else {
+                        &opaque_buffers
+                    },
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &asset_shader,
+                    entry_point: Some(fragment_entry_point(transparent)),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[color_target(color_format, transparent)],
+                }),
+                primitive: wgpu::PrimitiveState {
+                    front_face: wgpu::FrontFace::Ccw,
+                    cull_mode: Some(wgpu::Face::Back),
+                    ..Default::default()
+                },
+                depth_stencil: depth_state(transparent),
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
 
         let state = WgpuAcceleratedState {
+            environment_pipeline: environment_pipeline(false),
+            transparent_environment_pipeline: environment_pipeline(true),
+            asset_pipeline: asset_pipeline(false),
+            transparent_asset_pipeline: asset_pipeline(true),
             device,
             queue,
-            environment_pipeline,
-            asset_pipeline,
             pixel_size: std::mem::size_of::<[u8; 4]>() as u32,
             camera_uniform_buffer,
             camera_bind_group,
             colormap_buffer,
             colormap_bind_group,
+            layer_style_buffer,
+            layer_style_bind_group,
             color_format,
         };
 
@@ -927,10 +1385,16 @@ impl WgpuAccelerated {
             vertex_arena,
             assets,
             grids,
+            lines,
+            markers,
+            billboards,
+            transparent,
             frame_index: 0,
             frustum_culling: true,
             drawn_chunks: 0,
             environment_visible: true,
+            visible_layers: u64::MAX,
+            layer_opacities: [1.0; MAX_GEOMETRY_LAYERS as usize],
         })
     }
 
@@ -980,34 +1444,58 @@ impl WgpuAccelerated {
                 mapped_at_creation: false,
             })
         };
-        self.render_targets = Some(RenderTargets {
+        let old_targets = self.render_targets.replace(RenderTargets {
             width: config.width,
             height: config.height,
             render_texture: texture,
             render_texture_view: texture_view,
-            _depth_texture: depth_texture,
+            depth_texture,
             depth_texture_view,
             output_buffers: [create_output_buffer(), create_output_buffer()],
             padded_bytes_per_row,
             unpadded_bytes_per_row,
         });
+        if let Some(old) = old_targets {
+            for buffer in old.output_buffers {
+                destroy_buffer(&self.state.queue, buffer);
+            }
+            destroy_texture(&self.state.queue, old.render_texture);
+            destroy_texture(&self.state.queue, old.depth_texture);
+        }
         self.frame_index = 0;
     }
 
-    /// Flushes what changed since the last frame and culls the voxel
-    /// geometry for `camera_state`, before a frame is drawn.
+    /// Flushes what changed since the last frame, culls the voxel geometry
+    /// for `camera_state` and sorts what is transparent, before a frame is
+    /// drawn.
     fn prepare_frame(&mut self, camera_state: &camera::CameraState) {
         self.assets.flush_instances(&self.state.queue);
         self.grids.prepare(&self.state.device, &self.state.queue);
-        self.drawn_chunks = if self.frustum_culling {
-            self.vertex_arena.cull(
-                &self.state.device,
-                &self.state.queue,
-                &camera_state.frustum(),
-            )
-        } else {
-            self.vertex_arena.draw_count()
-        };
+        let frustum = self.frustum_culling.then(|| camera_state.frustum());
+        self.drawn_chunks = self.vertex_arena.cull(
+            &self.state.device,
+            &self.state.queue,
+            frustum.as_ref(),
+            self.layers_shown(|opacity| opacity >= 1.0),
+        );
+        self.transparent.begin(camera_state.position.into());
+        let layers = self.layers_shown(is_transparent);
+        for &(layer, ref vertices, center) in
+            self.vertex_arena.chunks_in_view(frustum.as_ref(), layers)
+        {
+            self.drawn_chunks += 1;
+            if self.environment_visible {
+                self.transparent.add_chunk(center, layer, vertices.clone());
+            }
+        }
+        self.assets.add_transparent(&mut self.transparent);
+        self.markers.add_transparent(&mut self.transparent);
+        for (id, center) in self.lines.transparent_strips() {
+            self.transparent.add_line_strip(center, id);
+        }
+        self.billboards.add_transparent(&mut self.transparent);
+        self.transparent
+            .finish(&self.state.device, &self.state.queue);
         self.state.queue.write_buffer(
             &self.state.camera_uniform_buffer,
             0,
@@ -1016,7 +1504,9 @@ impl WgpuAccelerated {
     }
 
     /// Records drawing the scene into `color_view` and `depth_view`, both
-    /// cleared first.
+    /// cleared first: everything opaque, then what is transparent from the
+    /// farthest to the nearest, then the line strips that are over everything
+    /// and last the billboards that are.
     fn encode_scene(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1049,18 +1539,24 @@ impl WgpuAccelerated {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        let draw_count = self.drawn_chunks;
-        let draw_buffer = if self.frustum_culling {
-            self.vertex_arena.visible_buffer()
-        } else {
-            self.vertex_arena.draw_buffer()
-        };
-        if draw_count > 0 && self.environment_visible {
+        if !self.vertex_arena.layer_ranges().is_empty() && self.environment_visible {
             render_pass.set_pipeline(&self.state.environment_pipeline);
             render_pass.set_bind_group(0, &self.state.camera_bind_group, &[]);
             render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
             render_pass.set_vertex_buffer(0, self.vertex_arena.vertex_buffer().slice(..));
-            render_pass.multi_draw_indirect(draw_buffer, 0, draw_count);
+            // One draw per layer, each with the style of the layer
+            for (layer, draws) in self.vertex_arena.layer_ranges() {
+                render_pass.set_bind_group(
+                    2,
+                    &self.state.layer_style_bind_group,
+                    &[*layer * LAYER_STYLE_STRIDE as u32],
+                );
+                render_pass.multi_draw_indirect(
+                    self.vertex_arena.visible_buffer(),
+                    draws.start as wgpu::BufferAddress * DRAW_ARGS_STRIDE,
+                    draws.len() as u32,
+                );
+            }
         }
         if !self.assets.is_empty() {
             render_pass.set_pipeline(&self.state.asset_pipeline);
@@ -1068,18 +1564,126 @@ impl WgpuAccelerated {
             render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
             render_pass.set_vertex_buffer(1, self.assets.transforms.buffer.slice(..));
             render_pass.set_vertex_buffer(2, self.assets.colors.buffer.slice(..));
-            for asset in &self.assets.assets {
+            for asset in self.assets.drawable() {
                 for (instances, texture) in self.assets.draw_runs(asset) {
-                    render_pass.set_bind_group(1, &self.assets.texture_bind_groups[texture], &[]);
-                    render_pass.draw(
-                        asset.vertex_offset..asset.vertex_offset + asset.vertex_count,
-                        instances,
-                    );
+                    let texture = self.assets.texture_store.bind_group(texture);
+                    render_pass.set_bind_group(1, texture, &[]);
+                    render_pass.draw(asset.vertices(), instances);
                 }
             }
         }
+        self.markers
+            .draw(&mut render_pass, &self.state.camera_bind_group);
         self.grids
             .draw(&mut render_pass, &self.state.camera_bind_group);
+        let camera = &self.state.camera_bind_group;
+        self.lines.draw_opaque(&mut render_pass, camera);
+        self.encode_transparent(&mut render_pass);
+        self.lines.draw_overlays(&mut render_pass, camera);
+        self.encode_overlay_billboards(&mut render_pass);
+    }
+
+    /// Records the draw calls of the billboards without a depth test.
+    fn encode_overlay_billboards(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        let draws = self.transparent.overlay_draws();
+        let Some(buffer) = self.transparent.billboard_buffer() else {
+            return;
+        };
+        if draws.is_empty() {
+            return;
+        }
+        let camera = &self.state.camera_bind_group;
+        self.billboards.begin(render_pass, camera, buffer, false);
+        for draw in draws {
+            if let TransparentDraw::Billboards { texture, instances } = draw {
+                let texture = self.assets.texture_store.bind_group(*texture);
+                BillboardBatch::draw(render_pass, texture, instances.clone());
+            }
+        }
+    }
+
+    /// Records the draw calls of the transparent pass.
+    fn encode_transparent(&self, render_pass: &mut wgpu::RenderPass<'_>) {
+        let camera = &self.state.camera_bind_group;
+        let mut last = None;
+        // The layer whose style is bound, among neighboring chunks
+        let mut bound_layer = None;
+        for draw in self.transparent.draws() {
+            // What the draws of a kind share is set for the first of them
+            let kind = std::mem::discriminant(draw);
+            let first = last.replace(kind) != Some(kind);
+            match draw {
+                TransparentDraw::Chunk { layer, vertices } => {
+                    if first {
+                        render_pass.set_pipeline(&self.state.transparent_environment_pipeline);
+                        render_pass.set_bind_group(0, camera, &[]);
+                        render_pass.set_bind_group(1, &self.state.colormap_bind_group, &[]);
+                        render_pass
+                            .set_vertex_buffer(0, self.vertex_arena.vertex_buffer().slice(..));
+                        bound_layer = None;
+                    }
+                    if bound_layer.replace(*layer) != Some(*layer) {
+                        render_pass.set_bind_group(
+                            2,
+                            &self.state.layer_style_bind_group,
+                            &[*layer * LAYER_STYLE_STRIDE as u32],
+                        );
+                    }
+                    render_pass.draw(vertices.clone(), 0..1);
+                }
+                TransparentDraw::Assets {
+                    vertices,
+                    texture,
+                    instances,
+                } => {
+                    let Some(buffer) = self.transparent.asset_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        render_pass.set_pipeline(&self.state.transparent_asset_pipeline);
+                        render_pass.set_bind_group(0, camera, &[]);
+                        render_pass.set_vertex_buffer(0, self.assets.vertex_buffer.slice(..));
+                        render_pass.set_vertex_buffer(1, buffer.slice(..));
+                    }
+                    let texture = self.assets.texture_store.bind_group(*texture);
+                    render_pass.set_bind_group(1, texture, &[]);
+                    render_pass.draw(vertices.clone(), instances.clone());
+                }
+                TransparentDraw::Markers { shape, instances } => {
+                    let Some(buffer) = self.transparent.marker_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        self.markers.begin_transparent(render_pass, camera);
+                    }
+                    self.markers.draw_transparent_markers(
+                        render_pass,
+                        buffer,
+                        *shape,
+                        instances.clone(),
+                    );
+                }
+                TransparentDraw::MarkerSet(id) => {
+                    if first {
+                        self.markers.begin_transparent(render_pass, camera);
+                    }
+                    self.markers.draw_transparent_set(render_pass, *id);
+                }
+                TransparentDraw::LineStrip(id) => {
+                    self.lines.draw_strip(render_pass, camera, *id);
+                }
+                TransparentDraw::Billboards { texture, instances } => {
+                    let Some(buffer) = self.transparent.billboard_buffer() else {
+                        continue;
+                    };
+                    if first {
+                        self.billboards.begin(render_pass, camera, buffer, true);
+                    }
+                    let texture = self.assets.texture_store.bind_group(*texture);
+                    BillboardBatch::draw(render_pass, texture, instances.clone());
+                }
+            }
+        }
     }
 
     /// Configures the surface and its depth buffer at the configured frame
@@ -1100,11 +1704,14 @@ impl WgpuAccelerated {
         targets
             .surface
             .configure(&self.state.device, &targets.config);
-        targets.depth = Some(create_depth_texture(
+        let depth = create_depth_texture(
             &self.state.device,
             configuration.width,
             configuration.height,
-        ));
+        );
+        if let Some((old, _)) = targets.depth.replace(depth) {
+            destroy_texture(&self.state.queue, old);
+        }
     }
 
     /// Draws a frame seen by `camera_state` into the surface of a renderer
@@ -1275,6 +1882,15 @@ impl Renderer for WgpuAccelerated {
     type GridId = u64;
     type GridDescription = grid::GridDescription;
 
+    type LineId = u64;
+    type LineDescription = lines::LineDescription;
+
+    type MarkersId = u64;
+    type MarkersDescription = markers::MarkersDescription;
+
+    type BillboardsId = u64;
+    type BillboardsDescription = billboards::BillboardsDescription;
+
     type CameraState = camera::CameraState;
 
     /// Takes effect with the next frame. After a change of the size the next
@@ -1285,6 +1901,8 @@ impl Renderer for WgpuAccelerated {
             COLORMAP_PARAMS_OFFSET,
             bytemuck::bytes_of(&colormap_params(&configuration)),
         );
+        self.lines
+            .set_viewport(&self.state.queue, configuration.width, configuration.height);
         self.active_configuration = Some(configuration);
         self.configure_surface(false);
         self.submit_writes();
@@ -1311,7 +1929,22 @@ impl Renderer for WgpuAccelerated {
     }
 
     fn update_geometry(&mut self, geometry_delta: Self::GeometryDelta) {
+        self.update_geometry_layer(0, geometry_delta);
+    }
+
+    /// # Panics
+    ///
+    /// For a layer of `MAX_GEOMETRY_LAYERS` or more, and, with nothing changed,
+    /// when the chunks of all layers would not fit into the largest buffer of
+    /// the GPU.
+    fn update_geometry_layer(&mut self, layer: u32, geometry_delta: Self::GeometryDelta) {
+        assert_layer(layer);
         let device = &self.state.device;
+        let counts = vertex_counts(&geometry_delta);
+        assert!(
+            self.vertex_arena.reserve(device, layer, &counts),
+            "the chunks do not fit into the largest buffer of the GPU"
+        );
         let queue = &self.state.queue;
         let mut vertices = Vec::new();
         for geometry::TriangleChunk {
@@ -1321,9 +1954,54 @@ impl Renderer for WgpuAccelerated {
         {
             vertices.clear();
             vertices.extend(quads.iter().flat_map(|triangle| triangle.to_vertices()));
-            self.vertex_arena.set_chunk(device, queue, index, &vertices);
+            self.vertex_arena
+                .set_chunk(device, queue, layer, index, &vertices);
         }
         self.vertex_arena.finish_update(device, queue);
+        self.submit_writes();
+    }
+
+    fn clear_geometry_layer(&mut self, layer: u32) {
+        assert_layer(layer);
+        self.vertex_arena.clear_layer(layer);
+        self.vertex_arena
+            .finish_update(&self.state.device, &self.state.queue);
+        self.submit_writes();
+    }
+
+    fn set_geometry_layer_visible(&mut self, layer: u32, visible: bool) {
+        assert_layer(layer);
+        if visible {
+            self.visible_layers |= 1 << layer;
+        } else {
+            self.visible_layers &= !(1 << layer);
+        }
+    }
+
+    fn set_geometry_layer_color(&mut self, layer: u32, color: Option<[f32; 3]>) {
+        assert_layer(layer);
+        let [r, g, b] = color.unwrap_or([0.0; 3]).map(|c| srgb_to_linear(c) as f32);
+        let style = [r, g, b, if color.is_some() { 1.0 } else { 0.0 }];
+        self.state.queue.write_buffer(
+            &self.state.layer_style_buffer,
+            layer as wgpu::BufferAddress * LAYER_STYLE_STRIDE,
+            bytemuck::bytes_of(&style),
+        );
+        self.submit_writes();
+    }
+
+    fn set_geometry_layer_opacity(&mut self, layer: u32, opacity: f32) {
+        assert_layer(layer);
+        assert_opacity(opacity);
+        if self.layer_opacities[layer as usize] == opacity {
+            return;
+        }
+        self.layer_opacities[layer as usize] = opacity;
+        self.state.queue.write_buffer(
+            &self.state.layer_style_buffer,
+            layer as wgpu::BufferAddress * LAYER_STYLE_STRIDE + LAYER_OPACITY_OFFSET,
+            bytemuck::bytes_of(&opacity),
+        );
         self.submit_writes();
     }
 
@@ -1337,12 +2015,38 @@ impl Renderer for WgpuAccelerated {
         instances: usize,
     ) -> Vec<Self::AssetInstanceId> {
         let vertices = asset_vertices(&description);
-        let first_instance =
+        let first_id =
             self.assets
-                .upload(&self.state.device, &self.state.queue, &vertices, instances)
-                as u64;
+                .upload(&self.state.device, &self.state.queue, &vertices, instances);
         self.submit_writes();
-        (first_instance..first_instance + instances as u64).collect()
+        (first_id..first_id + instances as u64).collect()
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such instance.
+    fn remove_asset(&mut self, instance_id: Self::AssetInstanceId) {
+        self.assets
+            .remove(&self.state.device, &self.state.queue, instance_id);
+        self.submit_writes();
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such instance, and as `upload_asset` does.
+    fn update_asset(
+        &mut self,
+        instance_id: Self::AssetInstanceId,
+        description: Self::AssetDescription,
+    ) {
+        let vertices = asset_vertices(&description);
+        self.assets.update(
+            &self.state.device,
+            &self.state.queue,
+            instance_id,
+            &vertices,
+        );
+        self.submit_writes();
     }
 
     /// # Panics
@@ -1353,32 +2057,65 @@ impl Renderer for WgpuAccelerated {
         instance_id: Self::AssetInstanceId,
         transform: Self::AssetTransform,
     ) {
-        self.assets.set_transform(instance_id as usize, transform);
+        self.assets.set_transform(instance_id, transform);
     }
 
     /// # Panics
     ///
     /// When there is no such instance.
     fn set_asset_visibility(&mut self, instance_id: Self::AssetInstanceId, visible: bool) {
-        self.assets.set_visible(instance_id as usize, visible);
+        self.assets.set_visible(instance_id, visible);
     }
 
     /// # Panics
     ///
     /// When there is no such instance.
     fn set_asset_color(&mut self, instance_id: Self::AssetInstanceId, color: [f32; 3]) {
-        self.assets.set_color(instance_id as usize, color);
+        self.assets.set_color(instance_id, color);
     }
 
     /// # Panics
     ///
-    /// When `rgba` does not hold `width * height * 4` bytes.
+    /// When there is no such instance, and for an opacity outside 0..=1.
+    fn set_asset_opacity(&mut self, instance_id: Self::AssetInstanceId, opacity: f32) {
+        assert_opacity(opacity);
+        self.assets.set_opacity(instance_id, opacity);
+    }
+
+    /// # Panics
+    ///
+    /// When a side is 0 or longer than the device's
+    /// `max_texture_dimension_2d`, and when `rgba` does not hold
+    /// `width * height * 4` bytes.
     fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Self::TextureId {
-        let texture =
-            self.assets
-                .upload_texture(&self.state.device, &self.state.queue, width, height, rgba);
+        let texture = self.assets.texture_store.upload(
+            &self.state.device,
+            &self.state.queue,
+            width,
+            height,
+            rgba,
+        );
         self.submit_writes();
         texture
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such texture, and when `rgba` does not hold as many
+    /// bytes as it was uploaded with.
+    fn update_texture(&mut self, texture: Self::TextureId, rgba: &[u8]) {
+        self.assets
+            .texture_store
+            .update(&self.state.queue, texture, rgba);
+        self.submit_writes();
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such texture.
+    fn remove_texture(&mut self, texture: Self::TextureId) {
+        self.assets.remove_texture(&self.state.queue, texture);
+        self.billboards.forget_texture(texture);
     }
 
     /// # Panics
@@ -1389,7 +2126,7 @@ impl Renderer for WgpuAccelerated {
         instance_id: Self::AssetInstanceId,
         texture: Option<Self::TextureId>,
     ) {
-        self.assets.set_texture(instance_id as usize, texture);
+        self.assets.set_texture(instance_id, texture);
     }
 
     /// # Panics
@@ -1405,14 +2142,89 @@ impl Renderer for WgpuAccelerated {
     ///
     /// When there is no such grid, and as [`Renderer::create_grid`] does.
     fn update_grid(&mut self, grid_id: Self::GridId, description: Self::GridDescription) {
-        self.grids.update(&self.state.device, grid_id, description);
+        self.grids
+            .update(&self.state.device, &self.state.queue, grid_id, description);
     }
 
     /// # Panics
     ///
     /// When there is no such grid.
     fn remove_grid(&mut self, grid_id: Self::GridId) {
-        self.grids.remove(grid_id);
+        self.grids.remove(&self.state.queue, grid_id);
+    }
+
+    fn create_line_strip(&mut self, description: Self::LineDescription) -> Self::LineId {
+        assert_valid_line(&description);
+        let id = self
+            .lines
+            .create(&self.state.device, &self.state.queue, &description);
+        self.submit_writes();
+        id
+    }
+
+    fn update_line_strip(&mut self, id: Self::LineId, description: Self::LineDescription) {
+        assert!(self.lines.contains(id), "line strip {id} does not exist");
+        assert_valid_line(&description);
+        self.lines
+            .update(&self.state.device, &self.state.queue, id, &description);
+        self.submit_writes();
+    }
+
+    fn remove_line_strip(&mut self, id: Self::LineId) {
+        self.lines.remove(&self.state.queue, id);
+    }
+
+    fn create_markers(&mut self, description: Self::MarkersDescription) -> Self::MarkersId {
+        assert_valid_markers(&description);
+        let id = self
+            .markers
+            .create(&self.state.device, &self.state.queue, &description);
+        self.submit_writes();
+        id
+    }
+
+    fn update_markers(&mut self, id: Self::MarkersId, description: Self::MarkersDescription) {
+        assert!(self.markers.contains(id), "markers {id} do not exist");
+        assert_valid_markers(&description);
+        self.markers
+            .update(&self.state.device, &self.state.queue, id, &description);
+        self.submit_writes();
+    }
+
+    fn remove_markers(&mut self, id: Self::MarkersId) {
+        self.markers.remove(&self.state.queue, id);
+    }
+
+    /// # Panics
+    ///
+    /// For a description that `BillboardsDescription::validate` refuses, and
+    /// when its texture does not exist.
+    fn create_billboards(
+        &mut self,
+        description: Self::BillboardsDescription,
+    ) -> Self::BillboardsId {
+        assert_valid_billboards(&description, &self.assets.texture_store);
+        self.billboards.create(&description)
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such set, and as `create_billboards` does.
+    fn update_billboards(
+        &mut self,
+        id: Self::BillboardsId,
+        description: Self::BillboardsDescription,
+    ) {
+        assert!(self.billboards.contains(id), "billboards {id} do not exist");
+        assert_valid_billboards(&description, &self.assets.texture_store);
+        self.billboards.update(id, &description);
+    }
+
+    /// # Panics
+    ///
+    /// When there is no such set.
+    fn remove_billboards(&mut self, id: Self::BillboardsId) {
+        self.billboards.remove(id);
     }
 
     fn set_frame_transform(&mut self, frame: &str, transform: Self::AssetTransform) {
@@ -1427,6 +2239,53 @@ impl Renderer for WgpuAccelerated {
 #[cfg(test)]
 mod tests {
     use super::{draw_runs, surface_format};
+
+    #[test]
+    fn meshes_and_instances_have_to_fit_the_largest_buffer() {
+        use super::{ASSET_VERTEX_STRIDE, AssetVertex, Assets, NoRoom};
+        use crate::wgpu_utils::test_support::TestGpu;
+
+        let gpu = TestGpu::new();
+        let mut assets = Assets::new(&gpu.device, &gpu.queue);
+        let vertices = |count| vec![<AssetVertex as bytemuck::Zeroable>::zeroed(); count];
+        // Room for 100 vertices, or 114 instances of 28 bytes
+        let limit = 100 * ASSET_VERTEX_STRIDE;
+        assert_eq!(assets.check_room(None, 100, 114, limit), Ok(()));
+        assert_eq!(
+            assets.check_room(None, 101, 1, limit),
+            Err(NoRoom::Vertices)
+        );
+        assert_eq!(
+            assets.check_room(None, 1, 115, limit),
+            Err(NoRoom::Instances)
+        );
+        assert_eq!(
+            assets.check_room(None, u64::MAX, 1, limit),
+            Err(NoRoom::Vertices)
+        );
+        assert_eq!(
+            assets.check_room(None, 1, u64::MAX, limit),
+            Err(NoRoom::Instances)
+        );
+
+        let first = assets.upload(&gpu.device, &gpu.queue, &vertices(30), 10);
+        let second = assets.upload(&gpu.device, &gpu.queue, &vertices(60), 100);
+        assert_eq!(assets.check_room(None, 10, 4, limit), Ok(()));
+        assert_eq!(assets.check_room(None, 11, 1, limit), Err(NoRoom::Vertices));
+        assert_eq!(assets.check_room(None, 1, 5, limit), Err(NoRoom::Instances));
+        // A replaced mesh gives its room back first
+        assert_eq!(assets.check_room(Some(second), 70, 0, limit), Ok(()));
+        assert_eq!(
+            assets.check_room(Some(second), 71, 0, limit),
+            Err(NoRoom::Vertices)
+        );
+        // The room of a removed one is used again, in one piece
+        assets.remove(&gpu.device, &gpu.queue, first);
+        assert_eq!(assets.check_room(None, 30, 10, limit), Ok(()));
+        assert_eq!(assets.check_room(None, 31, 1, limit), Err(NoRoom::Vertices));
+        // Without instances an upload keeps nothing, its mesh needs no room
+        assert_eq!(assets.check_room(None, 31, 0, limit), Ok(()));
+    }
 
     #[test]
     fn surfaces_take_rgba_before_bgra() {
@@ -1444,17 +2303,35 @@ mod tests {
     }
 
     fn runs(visible: &[bool], first: u32) -> Vec<(u32, u32)> {
-        draw_runs(visible, &vec![0; visible.len()], first)
-            .into_iter()
-            .map(|(range, _)| (range.start, range.end))
-            .collect()
+        draw_runs(
+            visible,
+            &vec![1.0; visible.len()],
+            &vec![0; visible.len()],
+            first,
+        )
+        .into_iter()
+        .map(|(range, _)| (range.start, range.end))
+        .collect()
     }
 
     #[test]
     fn texture_changes_split_runs() {
         assert_eq!(
-            draw_runs(&[true, true, true, false, true], &[0, 1, 1, 1, 1], 4),
+            draw_runs(
+                &[true, true, true, false, true],
+                &[1.0; 5],
+                &[0, 1, 1, 1, 1],
+                4
+            ),
             [(4..5, 0), (5..7, 1), (8..9, 1)]
+        );
+    }
+
+    #[test]
+    fn transparent_instances_split_runs() {
+        assert_eq!(
+            draw_runs(&[true; 5], &[1.0, 0.5, 1.0, 1.0, 0.0], &[0; 5], 4),
+            [(4..5, 0), (6..8, 0)]
         );
     }
 
@@ -1823,6 +2700,965 @@ mod tests {
         );
     }
 
+    /// Layers are another upload path: what they stage is freed without a
+    /// frame too, and clearing a layer gives its buffer space back.
+    #[test]
+    fn layer_uploads_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Renderer,
+            geometry::{DiscretePoint, RealTriangle, TriangleChunk},
+            wgpu_utils::{VERTEX_STRIDE, test_support::TestGpu},
+        };
+
+        const LAYER: u32 = 3;
+        const CHUNKS: i32 = 64;
+        const TRIANGLES: usize = 1000;
+        const UPDATES: usize = 50;
+        const CYCLES: usize = 200;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let update = |version: usize| -> Vec<TriangleChunk> {
+            (0..CHUNKS)
+                .map(|i| TriangleChunk {
+                    index: DiscretePoint {
+                        x: i * 16,
+                        y: 0,
+                        z: 0,
+                    },
+                    triangles: (0..TRIANGLES)
+                        .map(|t| {
+                            let x = i as f32 + t as f32 * 1.0e-3;
+                            let y = version as f32;
+                            RealTriangle {
+                                v0: [x, y, 0.0],
+                                v1: [x + 1.0, y, 0.0],
+                                v2: [x, y + 1.0, 0.0],
+                            }
+                        })
+                        .collect(),
+                })
+                .collect()
+        };
+        let update_bytes = (CHUNKS as usize * TRIANGLES * 3) as isize * VERTEX_STRIDE as isize;
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.update_geometry_layer(LAYER, update(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_geometry_layer(LAYER, update(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < update_bytes,
+            "{UPDATES} updates of {update_bytes} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Filling and clearing over and over neither stages nor allocates for good
+        renderer.clear_geometry_layer(LAYER);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            renderer.update_geometry_layer(LAYER, update(version));
+            renderer.clear_geometry_layer(LAYER);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= update_bytes,
+            "{CYCLES} fills and clears of {update_bytes} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Tinting a layer is a queue write of its own: the staging copy of each
+    /// one has to be freed without a frame, like those of geometry.
+    #[test]
+    fn layer_tints_without_frames_do_not_pile_up() {
+        use super::{MAX_GEOMETRY_LAYERS, WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the tint of a layer
+        const BYTES_PER_CALL: isize = std::mem::size_of::<[f32; 4]>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.set_geometry_layer_color(0, Some([1.0, 0.0, 0.0]));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            let layer = call % MAX_GEOMETRY_LAYERS;
+            let tint = (call % 2 == 0).then_some([0.25, 0.5, call as f32 / CALLS as f32]);
+            renderer.set_geometry_layer_color(layer, tint);
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} tints without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
+    /// So is the opacity of a layer.
+    #[test]
+    fn layer_opacities_without_frames_do_not_pile_up() {
+        use super::{MAX_GEOMETRY_LAYERS, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the opacity of a layer
+        const BYTES_PER_CALL: isize = std::mem::size_of::<f32>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.set_geometry_layer_opacity(0, 0.5);
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            renderer.set_geometry_layer_opacity(
+                call % MAX_GEOMETRY_LAYERS,
+                (call + 1) as f32 / CALLS as f32,
+            );
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} opacities without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
+    /// Transparent things are sorted and uploaded again for every frame: the
+    /// memory for that stays what the most of them needed.
+    #[test]
+    fn transparent_frames_do_not_grow_gpu_memory() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const COUNT: usize = 5000;
+        const FRAMES: usize = 200;
+        // A pose, a color and an opacity for each instance and marker
+        const FRAME_BYTES: isize = (2 * COUNT * std::mem::size_of::<[f32; 11]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 16;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+        let camera = OrbitCamera::default().get_state(1.0);
+        let mut output = vec![0; (size * size * 4) as usize];
+
+        renderer.render(&camera, &mut output);
+        renderer.render(&camera, &mut output);
+        let empty = buffer_memory();
+        let ids = renderer.upload_asset(flat_mesh(1), COUNT);
+        for &id in &ids {
+            renderer.set_asset_opacity(id, 0.5);
+        }
+        renderer.create_markers(MarkersDescription {
+            shape: MarkerShape::Cube,
+            positions: vec![[0.0; 3]; COUNT],
+            scales: vec![0.1],
+            colors: vec![[1.0; 3]],
+            orientations: None,
+            opacity: 0.5,
+        });
+        renderer.render(&camera, &mut output);
+        renderer.render(&camera, &mut output);
+        let start = buffer_memory();
+        assert!(
+            start - empty >= FRAME_BYTES,
+            "transparent things take {} bytes",
+            start - empty
+        );
+        for frame in 0..FRAMES {
+            // Fewer and more of them
+            renderer.set_asset_opacity(ids[frame % COUNT], (frame % 2) as f32);
+            renderer.render(&camera, &mut output);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < FRAME_BYTES,
+            "{FRAMES} frames of {FRAME_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Line strips are upload paths of their own: creating one, replacing its
+    /// points and dropping it all stage queue writes, whose copies have to be
+    /// freed without a frame.
+    #[test]
+    fn line_uploads_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, lines::LineDescription, wgpu_utils::test_support::TestGpu};
+
+        const POINTS: usize = 10_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 100;
+        // A point is a position and a color
+        const UPDATE_BYTES: isize = (POINTS * std::mem::size_of::<[f32; 6]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let strip = |version: usize| LineDescription {
+            points: (0..POINTS)
+                .map(|k| [k as f32 * 1.0e-3, version as f32, 0.0])
+                .collect(),
+            colors: vec![[0.25, 0.5, 0.75]; POINTS],
+            width_px: 2.0,
+            depth_test: true,
+            opacity: 1.0,
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_line_strip(strip(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_line_strip(id, strip(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Creating and removing strips over and over neither stages nor allocates for good
+        renderer.remove_line_strip(id);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            let id = renderer.create_line_strip(strip(version));
+            renderer.remove_line_strip(id);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} creations and removals of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// A strip that goes behind the camera is cut at the near plane: it looks
+    /// like the strip that ends there.
+    #[test]
+    fn line_strip_behind_the_camera_is_cut_at_the_near_plane() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, camera::OrbitCamera, lines::LineDescription,
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 32;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        // The camera is at z = 5 looking down the z axis, its near plane at
+        // z = 4.9. The strip starts below the axis in view and ends 45 units
+        // behind the camera.
+        let strip = |end: [f32; 3]| LineDescription {
+            points: vec![[0.0, -1.0, 0.0], end],
+            colors: vec![[1.0, 1.0, 1.0]],
+            width_px: 3.0,
+            depth_test: true,
+            opacity: 1.0,
+        };
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; (size * size * 4) as usize];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            output
+        };
+        let behind = renderer.create_line_strip(strip([-4.0, -1.0, 50.0]));
+        let uncut = frame(&mut renderer);
+        // Just short of where the strip crosses the near plane
+        let at_the_plane = 4.89 / 50.0;
+        renderer.update_line_strip(behind, strip([-4.0 * at_the_plane, -1.0, 4.89]));
+        let cut = frame(&mut renderer);
+
+        let lit = |output: &[u8]| {
+            output
+                .chunks(4)
+                .filter(|pixel| pixel[..3] != [0; 3])
+                .count()
+        };
+        assert!(lit(&cut) > 10, "{} pixels drawn", lit(&cut));
+        let different = uncut
+            .chunks(4)
+            .zip(cut.chunks(4))
+            .filter(|(a, b)| a != b)
+            .count();
+        assert!(
+            different <= 2,
+            "{different} pixels differ from the strip cut by hand"
+        );
+    }
+
+    /// The frame size, which the line shader needs to give lines a width in
+    /// pixels, is written by `configure`: those writes are freed without a
+    /// frame too.
+    #[test]
+    fn line_viewport_writes_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const CALLS: u32 = 20_000;
+        // What each call writes, at least: the frame size, as the shader reads it
+        const BYTES_PER_CALL: isize = std::mem::size_of::<[f32; 4]>() as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let configuration = |size: u32| WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        renderer.configure(configuration(16));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for call in 0..CALLS {
+            renderer.configure(configuration(16 + call % 2));
+        }
+        let grown = buffer_memory() - before;
+        let staged = CALLS as isize * BYTES_PER_CALL;
+        assert!(
+            grown < staged / 10,
+            "{CALLS} resizes without a frame left {grown} bytes behind of the {staged} they wrote"
+        );
+    }
+
+    /// A live marker is a new asset every time: uploading and removing one over
+    /// and over, without a frame, neither stages nor allocates for good.
+    #[test]
+    fn asset_churn_does_not_grow_gpu_memory() {
+        use super::{AssetVertex, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const TRIANGLES: usize = 10_000;
+        const CYCLES: usize = 1000;
+        const ASSET_BYTES: isize = (TRIANGLES * 3 * std::mem::size_of::<AssetVertex>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let start = buffer_memory();
+        assert!(start > 0, "wgpu counts no buffer memory");
+        for _ in 0..CYCLES {
+            let ids = renderer.upload_asset(flat_mesh(TRIANGLES), 1);
+            renderer.remove_asset(ids[0]);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= ASSET_BYTES,
+            "{CYCLES} uploads and removals of {ASSET_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Replacing the geometry is an upload path of its own.
+    #[test]
+    fn asset_updates_without_frames_do_not_pile_up() {
+        use super::{AssetVertex, WgpuAccelerated};
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const TRIANGLES: usize = 10_000;
+        const UPDATES: usize = 1000;
+        const ASSET_BYTES: isize = (TRIANGLES * 3 * std::mem::size_of::<AssetVertex>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let ids = renderer.upload_asset(flat_mesh(TRIANGLES), 1);
+        let start = buffer_memory();
+        assert!(start > 0, "wgpu counts no buffer memory");
+        for version in 0..UPDATES {
+            renderer.update_asset(ids[0], flat_mesh(TRIANGLES - version % 100));
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() <= ASSET_BYTES,
+            "{UPDATES} updates of {ASSET_BYTES} bytes without a frame moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Assets of different sizes, removed and replaced out of order, leave
+    /// holes. Closing them moves the others, which have to look as before, and
+    /// keeps the room taken within twice what is in use.
+    #[test]
+    fn assets_survive_the_others_being_removed() {
+        use super::{INITIAL_ASSET_VERTEX_CAPACITY, WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            geometry::{RealTwist, Vector3D},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let size = 32;
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: size,
+            height: size,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; (size * size * 4) as usize];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            output
+        };
+        let at = |x: f32| {
+            let mut transform = RealTwist::identity();
+            transform.linear = Vector3D { x, y: 0.0, z: 0.0 };
+            transform
+        };
+
+        // A mesh without triangles is moved along with the others
+        let empty = renderer.upload_asset(flat_mesh(0), 1);
+        // A big asset with many instances in front of the two that stay
+        let removed = renderer.upload_asset(flat_mesh(3000), 10);
+        for &id in &removed {
+            renderer.set_asset_visibility(id, false);
+        }
+        let green = renderer.upload_asset(flat_mesh(2), 2);
+        renderer.set_asset_color(green[1], [0.0, 1.0, 0.0]);
+        renderer.set_asset_transform(green[1], at(-0.8));
+        renderer.set_asset_visibility(green[0], false);
+        let red = renderer.upload_asset(flat_mesh(1), 1);
+        renderer.set_asset_color(red[0], [1.0, 0.0, 0.0]);
+        renderer.set_asset_transform(red[0], at(0.8));
+        // Red moves down when the asset before it goes, its texture with it
+        let gray = renderer.upload_texture(1, 1, &[128, 128, 128, 255]);
+        renderer.set_asset_texture(red[0], Some(gray));
+        let before = frame(&mut renderer);
+        let has = |frame: &[u8], bgr: [bool; 3]| {
+            frame
+                .chunks(4)
+                .any(|pixel| (0..3).all(|k| (pixel[k] > 0) == bgr[k]))
+        };
+        assert!(has(&before, [false, true, false]), "no green");
+        assert!(has(&before, [false, false, true]), "no red");
+
+        renderer.remove_asset(removed[3]);
+        assert_eq!(renderer.assets.vertex_ranges.end(), 9);
+        assert_eq!(renderer.assets.instance_slots.end(), 4);
+        assert_eq!(renderer.asset_instance_count(), 4);
+        assert_eq!(frame(&mut renderer), before);
+
+        // Growing past the initial buffer moves what is in it
+        let big = renderer.upload_asset(flat_mesh(3), 1);
+        renderer.set_asset_visibility(big[0], false);
+        renderer.update_asset(big[0], flat_mesh(INITIAL_ASSET_VERTEX_CAPACITY / 3 + 1));
+        assert_eq!(frame(&mut renderer), before);
+        renderer.remove_asset(big[0]);
+
+        // Uploads, updates and removals out of order stay within bounds
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+        let start = buffer_memory();
+        let mut live = Vec::new();
+        for cycle in 0..500 {
+            let ids = renderer.upload_asset(flat_mesh(1 + cycle * 7 % 90), 1 + cycle % 4);
+            for &id in &ids {
+                renderer.set_asset_visibility(id, false);
+            }
+            live.push((ids[0], 1 + cycle * 7 % 90, 1 + cycle % 4));
+            if cycle % 3 == 0 {
+                let k = cycle * 5 % live.len();
+                live[k].1 = 1 + cycle * 11 % 150;
+                renderer.update_asset(live[k].0, flat_mesh(live[k].1));
+            }
+            if live.len() > 8 {
+                renderer.remove_asset(live.remove(cycle * 13 % live.len()).0);
+            }
+            let vertices = 9 + live.iter().map(|asset| asset.1 * 3).sum::<usize>();
+            let instances = 4 + live.iter().map(|asset| asset.2).sum::<usize>();
+            let ranges = &renderer.assets.vertex_ranges;
+            let slots = &renderer.assets.instance_slots;
+            assert!(ranges.end() as usize <= 2 * vertices, "cycle {cycle}");
+            assert!(slots.end() as usize <= 2 * instances, "cycle {cycle}");
+        }
+        // The buffers that closing the holes replaced are gone
+        let drift = buffer_memory() - start;
+        assert!(drift.abs() < 1 << 20, "{drift} bytes");
+        assert_eq!(frame(&mut renderer), before);
+        renderer.remove_asset(empty[0]);
+    }
+
+    /// Textures are another upload path: what an upload or an update stages is
+    /// freed without a frame.
+    #[test]
+    fn texture_uploads_without_frames_do_not_pile_up() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const SIDE: u32 = 2048;
+        const UPDATES: usize = 50;
+        const TEXTURE_BYTES: isize = (SIDE * SIDE * 4) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let rgba = vec![128; TEXTURE_BYTES as usize];
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        let texture = renderer.upload_texture(SIDE, SIDE, &rgba);
+        let uploaded = buffer_memory() - before;
+        assert!(uploaded < TEXTURE_BYTES, "an upload left {uploaded} bytes");
+
+        for _ in 0..UPDATES {
+            renderer.update_texture(texture, &rgba);
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < TEXTURE_BYTES,
+            "{UPDATES} updates of {TEXTURE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+    }
+
+    /// Uploading and removing textures over and over, without a frame, neither
+    /// stages nor allocates for good.
+    #[test]
+    fn texture_churn_does_not_grow_gpu_memory() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        const SIDE: u32 = 512;
+        const CYCLES: usize = 200;
+        const TEXTURE_BYTES: isize = (SIDE * SIDE * 4) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let device = renderer.state.device.clone();
+        let memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            let counters = device.get_internal_counters().hal;
+            (
+                counters.buffer_memory.read(),
+                counters.texture_memory.read(),
+            )
+        };
+
+        let rgba = vec![128; TEXTURE_BYTES as usize];
+        let (buffers, textures) = memory();
+        let kept = renderer.upload_texture(SIDE, SIDE, &rgba);
+        assert!(memory().1 > textures, "wgpu counts no texture memory");
+        renderer.remove_texture(kept);
+        for _ in 0..CYCLES {
+            let texture = renderer.upload_texture(SIDE, SIDE, &rgba);
+            renderer.remove_texture(texture);
+        }
+        let drift = (memory().0 - buffers, memory().1 - textures);
+        assert!(
+            drift.0.abs() < TEXTURE_BYTES && drift.1.abs() < TEXTURE_BYTES,
+            "{CYCLES} uploads and removals of {TEXTURE_BYTES} bytes moved the buffer and \
+             texture memory by {drift:?} bytes"
+        );
+    }
+
+    /// Markers are an upload path of their own: setting them again and again
+    /// without a frame neither stages nor allocates for good.
+    #[test]
+    fn marker_updates_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Renderer,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const MARKERS: usize = 100_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 100;
+        // A marker is a position, a scale, a rotation and a color
+        const UPDATE_BYTES: isize = (MARKERS * std::mem::size_of::<[f32; 11]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let markers = |version: usize| MarkersDescription {
+            shape: MarkerShape::Sphere,
+            positions: (0..MARKERS)
+                .map(|k| [k as f32 * 1.0e-3, version as f32, 0.0])
+                .collect(),
+            scales: vec![0.1],
+            colors: vec![[0.25, 0.5, 0.75]],
+            orientations: None,
+            opacity: 1.0,
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_markers(markers(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_markers(id, markers(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // Creating and removing sets over and over neither stages nor allocates for good
+        renderer.remove_markers(id);
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            let id = renderer.create_markers(markers(version));
+            renderer.remove_markers(id);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} creations and removals of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    /// Billboards are uploaded by the frames alone: changing them without one
+    /// stages nothing, and frames of changing sets do not grow the GPU memory.
+    #[test]
+    fn billboard_updates_without_frames_do_not_pile_up() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, billboards::BillboardsDescription, camera::OrbitCamera,
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        const BILLBOARDS: usize = 20_000;
+        const UPDATES: usize = 100;
+        const CYCLES: usize = 30;
+        // A billboard is 14 numbers
+        const UPDATE_BYTES: isize = (BILLBOARDS * std::mem::size_of::<[f32; 14]>()) as isize;
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let billboards = |version: usize| BillboardsDescription {
+            texture: None,
+            positions: (0..BILLBOARDS)
+                .map(|k| [k as f32 * 1.0e-4, version as f32 * 1.0e-3, 0.0])
+                .collect(),
+            sizes: vec![[1.0, 1.0]],
+            size_in_pixels: true,
+            uv_rects: vec![],
+            colors: vec![[0.25, 0.5, 0.75]],
+            opacity: 1.0,
+            depth_test: !version.is_multiple_of(2),
+        };
+        let device = renderer.state.device.clone();
+        let buffer_memory = || {
+            device
+                .poll(wgpu::PollType::Wait {
+                    submission_index: None,
+                    timeout: None,
+                })
+                .expect("waiting for the GPU failed");
+            device.get_internal_counters().hal.buffer_memory.read()
+        };
+
+        let id = renderer.create_billboards(billboards(0));
+        let before = buffer_memory();
+        assert!(before > 0, "wgpu counts no buffer memory");
+        for version in 1..=UPDATES {
+            renderer.update_billboards(id, billboards(version));
+        }
+        let grown = buffer_memory() - before;
+        assert!(
+            grown < UPDATE_BYTES,
+            "{UPDATES} updates of {UPDATE_BYTES} bytes without a frame left {grown} bytes behind"
+        );
+
+        // With frames, the first of which make the buffers
+        let camera = OrbitCamera::default().get_state(1.0);
+        let mut output = vec![0; 16 * 16 * 4];
+        let mut id = id;
+        let mut cycle = |renderer: &mut WgpuAccelerated, version| {
+            renderer.remove_billboards(id);
+            id = renderer.create_billboards(billboards(version));
+            renderer.render(&camera, &mut output);
+        };
+        for version in 0..3 {
+            cycle(&mut renderer, version);
+        }
+        let start = buffer_memory();
+        for version in 0..CYCLES {
+            cycle(&mut renderer, version);
+        }
+        let drift = buffer_memory() - start;
+        assert!(
+            drift.abs() < UPDATE_BYTES,
+            "{CYCLES} frames of {UPDATE_BYTES} bytes moved the buffer memory by {drift} bytes"
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "billboards 0 do not exist")]
+    fn removed_billboards_can_not_be_updated() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let id = renderer.create_billboards(no_billboards(None));
+        renderer.remove_billboards(id);
+        renderer.update_billboards(id, no_billboards(None));
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown texture 1")]
+    fn billboards_need_a_texture_that_exists() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let texture = renderer.upload_texture(1, 1, &[255; 4]);
+        renderer.remove_texture(texture);
+        renderer.create_billboards(no_billboards(Some(texture)));
+    }
+
+    fn no_billboards(texture: Option<usize>) -> crate::billboards::BillboardsDescription {
+        crate::billboards::BillboardsDescription {
+            texture,
+            positions: vec![],
+            sizes: vec![],
+            size_in_pixels: false,
+            uv_rects: vec![],
+            colors: vec![],
+            opacity: 1.0,
+            depth_test: true,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "markers 0 do not exist")]
+    fn removed_markers_can_not_be_updated() {
+        use super::WgpuAccelerated;
+        use crate::{
+            Renderer,
+            markers::{MarkerShape, MarkersDescription},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let markers = MarkersDescription {
+            shape: MarkerShape::Cube,
+            positions: vec![[0.0; 3]],
+            scales: vec![1.0],
+            colors: vec![[1.0; 3]],
+            orientations: None,
+            opacity: 1.0,
+        };
+        let id = renderer.create_markers(markers.clone());
+        renderer.remove_markers(id);
+        renderer.create_markers(markers.clone());
+        renderer.update_markers(id, markers);
+    }
+
+    #[test]
+    #[should_panic(expected = "asset instance 0 does not exist")]
+    fn removed_instances_can_not_be_changed() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        let ids = renderer.upload_asset(flat_mesh(1), 1);
+        renderer.remove_asset(ids[0]);
+        renderer.upload_asset(flat_mesh(1), 1);
+        renderer.set_asset_color(ids[0], [1.0, 0.0, 0.0]);
+    }
+
+    /// `triangles` times the same small triangle facing +Z at the origin.
+    fn flat_mesh(triangles: usize) -> crate::mesh::Mesh {
+        let triangle = crate::geometry::RealTriangle {
+            v0: [-0.3, -0.3, 0.0],
+            v1: [0.3, -0.3, 0.0],
+            v2: [0.0, 0.3, 0.0],
+        };
+        crate::mesh::Mesh {
+            triangles: vec![triangle; triangles],
+            uvs: None,
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "layer")]
+    fn layers_are_numbered_below_the_maximum() {
+        use super::WgpuAccelerated;
+        use crate::{Renderer, wgpu_utils::test_support::TestGpu};
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.update_geometry_layer(super::MAX_GEOMETRY_LAYERS, Vec::new());
+    }
+
     /// A canvas can take an RGBA format rather than the offscreen BGRA one:
     /// every pipeline, grids included, has to draw into it.
     #[test]
@@ -1841,6 +3677,7 @@ mod tests {
         let mut renderer = pollster::block_on(WgpuAccelerated::from_adapter(
             &adapter,
             wgpu::TextureFormat::Rgba8UnormSrgb,
+            adapter.limits().max_buffer_size,
         ))
         .expect("no GPU device");
         let size = 32;
@@ -1871,5 +3708,112 @@ mod tests {
             .filter(|&&[r, g, b, _]| r == 255 && g.abs_diff(128) <= 1 && b == 0)
             .count();
         assert!(orange > 10, "{orange} grid pixels");
+    }
+
+    /// Voxel geometry that does not fit into the largest buffer is refused
+    /// before anything changes, and the renderer goes on working.
+    #[test]
+    fn geometry_beyond_the_largest_buffer_is_refused() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer,
+            camera::OrbitCamera,
+            geometry::{DiscretePoint, RealTriangle, TriangleChunk},
+            wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        // Room for 1398101 vertices of voxel geometry (the smallest limit the
+        // renderer starts with)
+        let mut renderer = WgpuAccelerated::with_max_buffer_size(32 << 20);
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let chunk = |i: i32, triangles: usize| TriangleChunk {
+            index: DiscretePoint {
+                x: i * 16,
+                y: 0,
+                z: 0,
+            },
+            triangles: vec![
+                RealTriangle {
+                    v0: [-1.0, -1.0, 0.0],
+                    v1: [1.0, -1.0, 0.0],
+                    v2: [0.0, 1.0, 0.0],
+                };
+                triangles
+            ],
+        };
+        // Each of these takes a size class of 262144 vertices
+        const BIG: usize = 80_000;
+        renderer.update_geometry_layer(0, (0..3).map(|i| chunk(i, BIG)).collect());
+        renderer.update_geometry_layer(1, (0..2).map(|i| chunk(i, BIG)).collect());
+        let camera = OrbitCamera::default().get_state(1.0);
+        let frame = |renderer: &mut WgpuAccelerated| {
+            let mut output = vec![0; 16 * 16 * 4];
+            renderer.render(&camera, &mut output);
+            renderer.render(&camera, &mut output);
+            (output, renderer.drawn_chunks())
+        };
+        let before = frame(&mut renderer);
+        assert_eq!(before.1.1, 5);
+
+        // The layers share the buffer. A removal, a chunk that fits and two
+        // that do not: none of it happens.
+        let delta = vec![
+            chunk(0, 0),
+            chunk(8, 1),
+            chunk(9, BIG),
+            chunk(10, BIG),
+            chunk(11, BIG),
+        ];
+        let refused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            renderer.update_geometry_layer(0, delta);
+        }))
+        .expect_err("accepted");
+        let message = refused.downcast_ref::<String>().map(String::as_str);
+        let message = message.or_else(|| refused.downcast_ref::<&str>().copied());
+        assert!(
+            message.is_some_and(|message| message.contains("do not fit")),
+            "{message:?}"
+        );
+        assert!(frame(&mut renderer) == before, "the scene changed");
+
+        // What fits still goes in
+        renderer.update_geometry_layer(0, vec![chunk(8, 1)]);
+        assert_eq!(frame(&mut renderer).1.1, 6);
+    }
+
+    /// An asset without triangles has no part in the transparent pass, where it
+    /// would count against `MAX_TRANSPARENT_INSTANCES`.
+    #[test]
+    fn empty_assets_are_not_blended() {
+        use super::{WgpuAccelerated, WgpuAcceleratedConfiguration};
+        use crate::{
+            Camera, Renderer, camera::OrbitCamera, mesh::Mesh, wgpu_utils::test_support::TestGpu,
+        };
+
+        let _lock = TestGpu::new();
+        let mut renderer = WgpuAccelerated::new().expect("no wgpu adapter available");
+        renderer.configure(WgpuAcceleratedConfiguration {
+            width: 16,
+            height: 16,
+            background_color: super::DEFAULT_BACKGROUND_COLOR,
+            color_depth_range: super::DEFAULT_COLOR_DEPTH_RANGE,
+            terrain_coloring: super::TerrainColoring::default(),
+        });
+        let empty = Mesh {
+            triangles: Vec::new(),
+            uvs: None,
+        };
+        let id = renderer.upload_asset(empty, 1)[0];
+        renderer.set_asset_opacity(id, 0.5);
+        let mut output = vec![0; 16 * 16 * 4];
+        renderer.render(&OrbitCamera::default().get_state(1.0), &mut output);
+        assert!(renderer.transparent.draws().is_empty());
     }
 }

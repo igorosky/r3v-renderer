@@ -1073,6 +1073,196 @@ async function renderer_upload_checks_arguments() {
     check(same(renderer.upload_asset(mesh, 1), [0]));
 }
 
+async function renderer_rejects_removed_instances() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const ids = renderer.upload_asset(mesh, 2);
+    const camera = new rr.OrbitCamera();
+    check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+
+    // Removing one instance removes its asset, with all of them
+    renderer.remove_asset(ids[1]);
+    check(!lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+    for (const id of ids) {
+        const gone = `instance ${id}`;
+        await throws(() => renderer.set_asset_transform(id, IDENTITY), RangeError, gone);
+        await throws(() => renderer.set_asset_color(id, [1, 0, 0]), RangeError, gone);
+        await throws(() => renderer.set_asset_visibility(id, true), RangeError, gone);
+        await throws(() => renderer.remove_asset(id), RangeError, gone);
+        await throws(() => renderer.update_asset(id, mesh), RangeError, gone);
+    }
+
+    // Ids are not reused, the new asset is left alone by the old ones
+    check(same(renderer.upload_asset(mesh, 2), [2, 3]));
+    await throws(() => renderer.set_asset_visibility(0, false), RangeError, "instance 0");
+    await throws(() => renderer.remove_asset(1), RangeError, "instance 1");
+    check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+}
+
+async function renderer_update_asset_checks_arguments() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const camera = new rr.OrbitCamera();
+    await throws(() => renderer.update_asset(0, mesh), RangeError, "instance 0");
+    const [instance] = renderer.upload_asset(mesh, 1);
+    const before = [...await renderNow(renderer, camera, w, h)];
+
+    await throws(() => renderer.update_asset(instance + 1, mesh), RangeError, "instance 1");
+    await throws(() => renderer.remove_asset(instance + 1), RangeError, "instance 1");
+    for (const id of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_asset(id, mesh), RangeError, "instance_id");
+        await throws(() => renderer.remove_asset(id), RangeError, "instance_id");
+    }
+    for (const id of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_asset(id, mesh), TypeError, "instance_id");
+        await throws(() => renderer.remove_asset(id), TypeError, "instance_id");
+    }
+    await throws(() => renderer.update_asset(instance, [FRONT_TRIANGLE]), Error);
+    await throws(() => renderer.update_asset(instance), Error);
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // A mesh without triangles draws nothing, the instance stays
+    renderer.update_asset(instance, new rr.Mesh([]));
+    check(!lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+    renderer.update_asset(instance, mesh);
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+}
+
+/**
+ * Runs `test` with `taken()`, the sorted labels of the GPU buffers destroyed
+ * since it was last called. Dropping a buffer does nothing on the web, its
+ * memory comes back only when the JavaScript object is collected, so what the
+ * renderer replaces it has to destroy. `made()` gives the labels of the buffers
+ * created since it was last called.
+ */
+async function recordingDestroyedBuffers(test) {
+    const [destroyed, created] = [[], []];
+    const { destroy } = GPUBuffer.prototype;
+    const { createBuffer } = GPUDevice.prototype;
+    GPUBuffer.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    GPUDevice.prototype.createBuffer = function (descriptor) {
+        created.push(descriptor.label);
+        return createBuffer.call(this, descriptor);
+    };
+    try {
+        await test(() => destroyed.splice(0).sort(), () => created.splice(0).sort());
+    } finally {
+        GPUBuffer.prototype.destroy = destroy;
+        GPUDevice.prototype.createBuffer = createBuffer;
+    }
+}
+
+async function renderer_destroys_replaced_asset_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    const camera = new rr.OrbitCamera();
+    const [kept] = renderer.upload_asset(mesh, 1);
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const same_frame = async () => same([...await renderNow(renderer, camera, w, h)], before);
+
+    await recordingDestroyedBuffers(async (taken) => {
+        // More instances than the instance buffers hold at first
+        const many = renderer.upload_asset(mesh, 1024);
+        check(same(taken(), ["Asset Color Buffer", "Asset Transform Buffer"]), "instance growth");
+        for (const id of many) {
+            renderer.set_asset_visibility(id, false);
+        }
+        check(await same_frame());
+
+        // More vertices than the vertex buffer holds at first
+        renderer.update_asset(many[0], new rr.Mesh(Array(350_000).fill(FRONT_TRIANGLE)));
+        check(same(taken(), ["Asset Vertex Buffer"]), "vertex growth");
+        check(await same_frame());
+
+        // Closing the hole the big mesh leaves in front of another one
+        const [last] = renderer.upload_asset(mesh, 1);
+        renderer.set_asset_visibility(last, false);
+        check(same(taken(), []), "nothing replaced");
+        renderer.remove_asset(many[0]);
+        check(same(taken(), ["Asset Vertex Buffer"]), "compaction");
+        check(await same_frame());
+        renderer.remove_asset(kept);
+    });
+}
+
+async function renderer_destroys_replaced_output_buffers() {
+    const renderer = await makeRenderer(32, 32);
+    renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const camera = new rr.OrbitCamera();
+    await recordingDestroyedBuffers(async (taken) => {
+        check(lit(await renderNow(renderer, camera, 32, 32), 32, 16, 16));
+        check(same(taken(), []), "nothing replaced");
+        renderer.configure(new rr.WgpuRendererConfiguration(16, 8));
+        check(lit(await renderNow(renderer, camera, 16, 8), 16, 8, 4));
+        check(same(taken(), ["Output Buffer", "Output Buffer"]), "resize");
+    });
+}
+
+async function renderer_destroys_replaced_textures() {
+    const renderer = await makeRenderer(32, 32);
+    renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const camera = new rr.OrbitCamera();
+    const destroyed = [];
+    const taken = () => destroyed.splice(0).sort();
+    const { destroy } = GPUTexture.prototype;
+    GPUTexture.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    try {
+        check(lit(await renderNow(renderer, camera, 32, 32), 32, 16, 16));
+        check(same(taken(), []), "nothing replaced");
+        renderer.configure(new rr.WgpuRendererConfiguration(16, 8));
+        check(lit(await renderNow(renderer, camera, 16, 8), 16, 8, 4));
+        check(same(taken(), ["Depth Texture", "Render Texture"]), "resize");
+    } finally {
+        GPUTexture.prototype.destroy = destroy;
+    }
+}
+
+async function renderer_destroys_replaced_geometry_buffers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([3.2, 3.2, 0], 12);
+    /** A block in each of `side` by `side` chunks. */
+    const blocks = (side, voxelSize) => {
+        const tesselator = makeTesselator(voxelSize);
+        const points = [];
+        for (let x = 0; x < side; x++) {
+            for (let y = 0; y < side; y++) {
+                points.push(new rr.PointI(16 * x, 16 * y, 0, U32_MAX));
+            }
+        }
+        tesselator.update_input_geometry(points);
+        return tesselator.get_output_geometry_delta();
+    };
+
+    renderer.update_geometry_layer(0, blocks(1, 0.5));
+    const before = [...await renderNow(renderer, camera, w, h)];
+    check(countLit(Uint8Array.from(before), w, h) > 0);
+
+    await recordingDestroyedBuffers(async (taken) => {
+        // More vertices than the arena holds at first
+        renderer.update_geometry_layer(1, blocks(40, 0.01));
+        check(same(taken(), ["Vertex Arena Buffer"]), "vertex growth");
+        // More chunks in view than the draw buffer holds at first
+        const grown = await renderNow(renderer, camera, w, h);
+        check(same(taken(), ["Vertex Arena Draw Buffer"]), "draw growth");
+        check(countLit(grown, w, h) > countLit(Uint8Array.from(before), w, h));
+        // Most of the arena free: it is compacted
+        renderer.clear_geometry_layer(1);
+        check(same(taken(), ["Vertex Arena Buffer"]), "compaction");
+        check(same([...await renderNow(renderer, camera, w, h)], before));
+        check(same(taken(), []), "nothing replaced");
+    });
+}
+
 async function renderer_resize_restarts_readback() {
     const renderer = await makeRenderer(32, 32);
     renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
@@ -1103,9 +1293,30 @@ async function renderer_is_busy_while_rendering() {
         () => renderer.render_rgba(state, new Uint8Array(64)),
         () => renderer.configure(new rr.WgpuRendererConfiguration(8, 8)),
         () => renderer.update_geometry(delta),
+        () => renderer.update_geometry_layer(1, delta),
+        () => renderer.clear_geometry_layer(1),
+        () => renderer.set_geometry_layer_visible(1, false),
+        () => renderer.set_geometry_layer_color(1, null),
+        () => renderer.set_geometry_layer_opacity(1, 0.5),
+        () => renderer.set_asset_opacity(0, 0.5),
         () => renderer.upload_asset(mesh, 1),
+        () => renderer.upload_texture(1, 1, new Uint8Array(4)),
+        () => renderer.set_asset_texture(0, null),
+        () => renderer.update_texture(1, new Uint8Array(4)),
+        () => renderer.remove_texture(1),
         () => renderer.set_asset_visibility(0, false),
+        () => renderer.remove_asset(0),
+        () => renderer.update_asset(0, mesh),
         () => renderer.create_grid({}),
+        () => renderer.create_line_strip(acrossTheFrame()),
+        () => renderer.update_line_strip(0, acrossTheFrame()),
+        () => renderer.remove_line_strip(0),
+        () => renderer.create_markers(rowOfSpheres()),
+        () => renderer.update_markers(0, rowOfSpheres()),
+        () => renderer.remove_markers(0),
+        () => renderer.create_billboards(billboard()),
+        () => renderer.update_billboards(0, billboard()),
+        () => renderer.remove_billboards(0),
         () => renderer.set_frame_transform("base_link", IDENTITY),
     ].map((call) => throws(call, Error, "still running"));
     await pending;
@@ -1155,6 +1366,93 @@ async function renderer_hides_the_environment() {
     renderer.update_geometry(tesselator.get_output_geometry_delta());
     renderer.set_environment_visible(true);
     check(lit(await renderNow(renderer, camera, w, h), w, w / 2, h / 2));
+}
+
+/** The pixel at (x, y) as [b, g, r]. */
+function bgr(frame, width, x, y) {
+    const offset = (y * width + x) * 4;
+    return [frame[offset], frame[offset + 1], frame[offset + 2]];
+}
+
+async function renderer_layers_are_independent() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    // Two blocks of the same chunk (0, 0, 0): voxels 0..4 and 4..8 in x, 4..8 in y, 2..4 in z. Seen from the front
+    // with the middle between them, the left pixel is on layer 0's block and the right one on layer 1's.
+    const tesselator = makeTesselator(1.0);
+    tesselator.update_input_geometry([new rr.PointI(0, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(0, tesselator.get_output_geometry_delta());
+    const other = makeTesselator(1.0);
+    other.update_input_geometry([new rr.PointI(4, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(1, other.get_output_geometry_delta());
+    const camera = new rr.OrbitCamera([4, 6, 3], 10);
+    const [left, right, y] = [10, 22, h / 2];
+    const frame = await renderNow(renderer, camera, w, h);
+    check(lit(frame, w, left, y) && lit(frame, w, right, y));
+
+    // Hiding a layer hides its block only, and showing it brings back the same frame.
+    renderer.set_geometry_layer_visible(0, false);
+    let now = await renderNow(renderer, camera, w, h);
+    check(!lit(now, w, left, y) && lit(now, w, right, y));
+    renderer.set_geometry_layer_visible(0, true);
+    check(same([...await renderNow(renderer, camera, w, h)], [...frame]));
+
+    // The tint replaces the colormap of its layer, lit but flat.
+    renderer.set_geometry_layer_color(0, [1, 0, 0]);
+    now = await renderNow(renderer, camera, w, h);
+    const [b, g, r] = bgr(now, w, left, y);
+    // The front faces are lit dimly (the light comes from above), so only the hue is checked.
+    check(r > 100 && g < 40 && b < 40, fmt([r, g, b]));
+    check(same(bgr(now, w, right, y), bgr(frame, w, right, y)));
+    renderer.set_geometry_layer_color(0, null);
+    check(same([...await renderNow(renderer, camera, w, h)], [...frame]));
+
+    // Clearing a layer drops its chunks and keeps the other layer, visibility and tint.
+    renderer.set_geometry_layer_color(1, [0, 1, 0]);
+    renderer.clear_geometry_layer(1);
+    now = await renderNow(renderer, camera, w, h);
+    check(lit(now, w, left, y) && !lit(now, w, right, y));
+    other.update_input_geometry([new rr.PointI(4, 4, 2, 0)]);
+    other.get_output_geometry_delta();
+    other.update_input_geometry([new rr.PointI(4, 4, 2, U32_MAX)]);
+    renderer.update_geometry_layer(1, other.get_output_geometry_delta());
+    now = await renderNow(renderer, camera, w, h);
+    const [blue, green, red] = bgr(now, w, right, y);
+    check(green > 100 && red < 40 && blue < 40, fmt([red, green, blue]));
+}
+
+async function renderer_layer_arguments_are_checked() {
+    const renderer = await makeRenderer(4, 4);
+    const tesselator = makeTesselator(1.0);
+    tesselator.update_input_geometry([new rr.PointI(0, 0, 0, 1)]);
+    const delta = tesselator.get_output_geometry_delta();
+    const chunks = delta.length;
+
+    const bad = [[64, RangeError], [-1, RangeError], [1.5, RangeError], ["0", TypeError], [NaN, RangeError],
+        [undefined, TypeError], [null, TypeError]];
+    for (const [layer, cls] of bad) {
+        await throws(() => renderer.update_geometry_layer(layer, delta), cls, "layer");
+        await throws(() => renderer.clear_geometry_layer(layer), cls, "layer");
+        await throws(() => renderer.set_geometry_layer_visible(layer, true), cls, "layer");
+        await throws(() => renderer.set_geometry_layer_color(layer, null), cls, "layer");
+    }
+    // The delta is not taken by a call that fails.
+    check(delta.length === chunks);
+
+    for (const color of [[1.5, 0, 0], [0, -0.5, 0], [0, 0, NaN]]) {
+        await throws(() => renderer.set_geometry_layer_color(0, color), RangeError, "color");
+    }
+    for (const color of ["red", [1, 0], [1, 0, 0, 0], {}, undefined, 5]) {
+        await throws(() => renderer.set_geometry_layer_color(0, color), TypeError, "color");
+    }
+
+    // The first and the last layer work, the delta is taken by the first call that works.
+    renderer.set_geometry_layer_color(63, [0, 0.5, 1]);
+    renderer.set_geometry_layer_color(63, null);
+    renderer.set_geometry_layer_visible(63, false);
+    renderer.clear_geometry_layer(63);
+    renderer.update_geometry_layer(63, delta);
+    await throws(() => renderer.update_geometry_layer(0, delta), Error, "update_geometry");
 }
 
 async function renderer_canvas_checks_arguments() {
@@ -1403,6 +1701,887 @@ async function renderer_grid_checks_arguments() {
     await throws(() => renderer.remove_frame(5), TypeError, "frame");
 }
 
+async function renderer_destroys_replaced_grid_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const shown = async () => [...await renderNow(renderer, topDown(), w, h)];
+    const id = renderer.create_grid(orangeFloor());
+    const before = await shown();
+
+    await recordingDestroyedBuffers(async (taken) => {
+        renderer.update_grid(id, orangeFloor({ color: [0, 1, 0] }));
+        renderer.update_grid(id, orangeFloor());
+        check(same(taken(), []), "the lines stay");
+        renderer.update_grid(id, orangeFloor({ resolution: [0.5, 0.5, 0.5] }));
+        check(same(taken(), ["Grid Vertex Buffer"]), "resolution");
+        renderer.update_grid(id, orangeFloor({ size: [0, 0, 0] }));
+        check(same(taken(), ["Grid Vertex Buffer"]), "emptied");
+        renderer.update_grid(id, orangeFloor());
+        check(same(taken(), []));
+        check(same(await shown(), before));
+
+        // More grids than the instance buffer holds at first
+        const more = Array.from({ length: 16 }, () => renderer.create_grid(orangeFloor()));
+        check(same(await shown(), before));
+        check(same(taken(), ["Grid Instance Buffer"]), "instance growth");
+
+        for (const other of [id, ...more]) {
+            renderer.remove_grid(other);
+        }
+        check(same(taken(), Array(17).fill("Grid Vertex Buffer")), "removal");
+        check(countLit(await renderNow(renderer, topDown(), w, h), w, h) === 0);
+    });
+}
+
+// ----------------------------------------------------------- line strips
+
+const RED_BGR = [0, 0, 255];
+
+/** A strip of the width in pixels, across the middle of the frame of the default camera. */
+function acrossTheFrame(fields = {}) {
+    return {
+        points: new Float32Array([-10, 0, 0, 10, 0, 0]),
+        colors: new Float32Array([1, 0, 0]),
+        width_px: 4,
+        depth_test: true,
+        ...fields,
+    };
+}
+
+async function renderer_draws_line_strips() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const empty = await renderNow(renderer, camera, w, h);
+    check(countLit(empty, w, h) === 0);
+
+    // The flat Float32Array form is the fast one
+    const first = renderer.create_line_strip(acrossTheFrame());
+    check(first === 0);
+    const flat = await renderNow(renderer, camera, w, h);
+    check(pixelIs(flat, w, 16, 16, RED_BGR) || pixelIs(flat, w, 16, 15, RED_BGR), "no red strip in the middle");
+    check(pixelIs(flat, w, 2, 15, RED_BGR) && pixelIs(flat, w, w - 3, 15, RED_BGR), "the strip stops short");
+    check(!lit(flat, w, 16, 8) && !lit(flat, w, 16, 24), "the strip is wider than it should be");
+
+    // Arrays of numbers give the same frame
+    const second = renderer.create_line_strip({
+        points: [[-10, 0, 0], [10, 0, 0]],
+        colors: [[1, 0, 0]],
+        width_px: 4,
+        depth_test: true,
+    });
+    check(second === 1);
+    renderer.remove_line_strip(first);
+    check(same([...await renderNow(renderer, camera, w, h)], [...flat]));
+
+    // A color per point, as flat numbers and as arrays
+    const gradient = { points: [[-10, 0, 0], [10, 0, 0]], width_px: 4, depth_test: true };
+    renderer.update_line_strip(second, { ...gradient, colors: [[1, 0, 0], [0, 0, 1]] });
+    const arrays = await renderNow(renderer, camera, w, h);
+    const [leftBlue, leftRed] = [arrays[(15 * w + 4) * 4], arrays[(15 * w + 4) * 4 + 2]];
+    const [rightBlue, rightRed] = [arrays[(15 * w + 27) * 4], arrays[(15 * w + 27) * 4 + 2]];
+    check(leftRed > leftBlue && rightBlue > rightRed, `${fmt([leftRed, leftBlue, rightRed, rightBlue])}`);
+    renderer.update_line_strip(second, {
+        ...gradient,
+        points: new Float32Array([-10, 0, 0, 10, 0, 0]),
+        colors: new Float32Array([1, 0, 0, 0, 0, 1]),
+    });
+    check(same([...await renderNow(renderer, camera, w, h)], [...arrays]));
+
+    // A path of 100000 samples is two typed arrays, not 100000 objects
+    const samples = 100000;
+    const path = new Float32Array(3 * samples);
+    for (let k = 0; k < samples; k++) {
+        const t = k / (samples - 1);
+        path.set([-4 + 8 * t, Math.sin(t * 20) * 0.5, 0], 3 * k);
+    }
+    renderer.update_line_strip(second, { points: path, colors: new Float32Array([0, 1, 0]), width_px: 2, depth_test: false });
+    const wave = await renderNow(renderer, camera, w, h);
+    check(countPixels(wave, w, h, [0, 255, 0]) > 20, "the long path is not drawn");
+
+    // Removed strips are gone, ids are not reused, fewer than 2 points draw nothing
+    renderer.remove_line_strip(second);
+    check(same([...await renderNow(renderer, camera, w, h)], [...empty]));
+    const third = renderer.create_line_strip(acrossTheFrame({ points: new Float32Array([1, 2, 3]), colors: [[1, 1, 1]] }));
+    check(third === 2);
+    check(same([...await renderNow(renderer, camera, w, h)], [...empty]));
+}
+
+async function renderer_line_strip_checks_arguments() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const create = (fields) => () => renderer.create_line_strip(acrossTheFrame(fields));
+    const at = (point) => new Float32Array([-1, 0, 0, ...point]);
+
+    await throws(create({ points: at([NaN, 0, 0]) }), RangeError, "line point 1 is not finite");
+    await throws(create({ points: at([0, Infinity, 0]) }), RangeError, "not finite");
+    await throws(create({ points: [[0, 0, 0], [0, 0, -Infinity]] }), RangeError, "not finite");
+    await throws(create({ points: [[0, 0, 0], [0, 0, 1e300]] }), RangeError, "not finite");
+    await throws(create({ colors: new Float32Array(9) }), RangeError, "one color or one per point (2)");
+    await throws(create({ colors: [] }), RangeError, "one color or one per point");
+    await throws(create({ points: new Float32Array(9), colors: [[1, 0, 0], [0, 1, 0]] }), RangeError, "one color or one per point (3)");
+    await throws(create({ colors: [[1.5, 0, 0]] }), RangeError, "between 0 and 1");
+    await throws(create({ colors: new Float32Array([0, -0.5, 0]) }), RangeError, "between 0 and 1");
+    for (const width_px of [0, 0.5, 33, NaN, Infinity, -1]) {
+        await throws(create({ width_px }), RangeError, "line width");
+    }
+    await throws(create({ points: new Float32Array(7) }), RangeError, "3 per entry");
+    await throws(create({ colors: new Float32Array(4) }), RangeError, "3 per entry");
+    const most = 2 ** 20;
+    await throws(create({ points: new Float32Array(3 * (most + 1)) }), RangeError, "at most 1048576");
+    await throws(create({ points: new Array(most + 1) }), RangeError, "at most 1048576");
+    await throws(create({ colors: new Float32Array(3 * (most + 1)) }), RangeError, "at most 1048576");
+
+    await throws(create({ points: 5 }), TypeError, "description.points");
+    await throws(create({ points: new Float64Array(6) }), TypeError, "description.points");
+    await throws(create({ points: [[0, 0], [1, 1]] }), TypeError, "description.points[0]");
+    await throws(create({ points: [[0, 0, 0], [0, "1", 0]] }), TypeError, "description.points[1][1]");
+    await throws(create({ colors: "red" }), TypeError, "description.colors");
+    await throws(create({ colors: undefined }), TypeError, "description.colors");
+    await throws(create({ width_px: "3" }), TypeError, "description.width_px");
+    await throws(create({ width_px: undefined }), TypeError, "description.width_px");
+    await throws(create({ depth_test: 1 }), TypeError, "description.depth_test");
+    await throws(create({ depth_test: undefined }), TypeError, "description.depth_test");
+    await throws(() => renderer.create_line_strip(null), TypeError, "description");
+    await throws(() => renderer.create_line_strip(), TypeError, "description");
+
+    // The widest, narrowest and longest strips are fine
+    const widest = renderer.create_line_strip(acrossTheFrame({ width_px: 32 }));
+    check(widest === 0, "failed calls took ids");
+    renderer.update_line_strip(widest, acrossTheFrame({ width_px: 1 }));
+    renderer.update_line_strip(widest, acrossTheFrame({ points: new Float32Array(3 * most), colors: [[0, 0, 0]] }));
+    renderer.update_line_strip(widest, acrossTheFrame());
+
+    // A failed update changes nothing
+    const before = [...await renderNow(renderer, camera, w, h)];
+    check(countLit(Uint8Array.from(before), w, h) > 0);
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ width_px: 100 })), RangeError, "line width");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ points: [[NaN, 0, 0], [0, 0, 0]] })), RangeError, "not finite");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame({ colors: [] })), RangeError, "one color");
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // Unknown and removed ids
+    await throws(() => renderer.update_line_strip(widest + 1, acrossTheFrame()), RangeError, "line strip 1");
+    await throws(() => renderer.remove_line_strip(widest + 1), RangeError, "line strip 1");
+    for (const id of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.remove_line_strip(id), RangeError, "id");
+        await throws(() => renderer.update_line_strip(id, acrossTheFrame()), RangeError, "id");
+    }
+    for (const id of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.remove_line_strip(id), TypeError, "id");
+    }
+    renderer.remove_line_strip(widest);
+    await throws(() => renderer.remove_line_strip(widest), RangeError, "line strip 0");
+    await throws(() => renderer.update_line_strip(widest, acrossTheFrame()), RangeError, "line strip 0");
+    check(renderer.create_line_strip(acrossTheFrame()) === 1);
+}
+
+async function renderer_destroys_replaced_line_buffers() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera();
+    const shown = async () => [...await renderNow(renderer, camera, w, h)];
+    /** `count` points across the middle of the frame. */
+    const path = (count, fields = {}) => acrossTheFrame({
+        points: new Float32Array(Array.from({ length: count }, (_, k) => [-10 + 20 * k / Math.max(count - 1, 1), 0, 0]).flat()),
+        ...fields,
+    });
+
+    const id = renderer.create_line_strip(path(2));
+    const thin = await shown();
+    renderer.update_line_strip(id, path(2, { width_px: 12 }));
+    const wide = await shown();
+    check(!same(wide, thin));
+
+    await recordingDestroyedBuffers(async (taken, made) => {
+        // A few points that change are written into the same buffer
+        for (const count of [2, 3, 4, 5, 2]) {
+            renderer.update_line_strip(id, path(count));
+            renderer.update_line_strip(id, path(count));
+        }
+        check(same(made(), []) && same(taken(), []), "a small strip keeps its buffer");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(2, { width_px: 12 }));
+        check(same(made(), []) && same(taken(), []), "the width is written in place");
+        check(same(await shown(), wide));
+
+        renderer.update_line_strip(id, path(100));
+        check(same(taken(), ["Line Strip Buffer"]), "growth");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(2));
+        check(same(taken(), ["Line Strip Buffer"]), "shrinking");
+        check(same(await shown(), thin));
+        renderer.update_line_strip(id, path(1));
+        check(same(taken(), ["Line Strip Buffer"]), "emptied");
+        check(countLit(Uint8Array.from(await shown()), w, h) === 0);
+        renderer.update_line_strip(id, path(2));
+        check(same(taken(), []));
+        check(same(await shown(), thin));
+
+        renderer.remove_line_strip(id);
+        check(same(taken(), ["Line Strip Buffer", "Line Style Buffer"]), "removal");
+        const short = renderer.create_line_strip(path(1));
+        renderer.remove_line_strip(short);
+        check(same(taken(), ["Line Style Buffer"]), "removal of an empty strip");
+        check(countLit(Uint8Array.from(await shown()), w, h) === 0);
+    });
+}
+
+// ----------------------------------------------------------------- markers
+
+/** Spheres in a row along x, seen from above by `markersCamera`. */
+function rowOfSpheres(fields = {}) {
+    return {
+        shape: "sphere",
+        positions: new Float32Array([-2, 0, 0, 0, 0, 0, 2, 0, 0]),
+        scales: new Float32Array([1]),
+        colors: new Float32Array([1, 0, 0, 0, 1, 0, 0, 0, 1]),
+        ...fields,
+    };
+}
+
+/** About 6 units across at the ground, +X to the right and -Z up. */
+const markersCamera = () => new rr.OrbitCamera([0, 0, 0], 7.5, 0, 89);
+
+/** The red, green and blue of the pixel at (x, y) of a 64 wide frame. */
+const rgbAt = (frame, x, y) => {
+    const offset = (y * 64 + x) * 4;
+    return [frame[offset + 2], frame[offset + 1], frame[offset]];
+};
+
+/** Columns of the middle row where the markers of rowOfSpheres are. */
+const MARKER_COLUMNS = [11, 32, 53];
+
+async function renderer_draws_markers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const shown = async () => {
+        const frame = await renderNow(renderer, camera, w, h);
+        return MARKER_COLUMNS.map((x) => lit(frame, w, x, h / 2));
+    };
+
+    const id = renderer.create_markers(rowOfSpheres());
+    check(id === 0);
+    const frame = await renderNow(renderer, camera, w, h);
+    MARKER_COLUMNS.forEach((x, k) => {
+        const rgb = rgbAt(frame, x, h / 2);
+        check(rgb.every((value, channel) => (value > 0) === (channel === k)), `marker ${k} is ${rgb}`);
+    });
+    check(!lit(frame, w, 21, h / 2) && !lit(frame, w, w / 2, 2));
+
+    renderer.update_markers(id, rowOfSpheres({ positions: new Float32Array([2, 0, 0]), colors: new Float32Array([1, 1, 1]) }));
+    check(same(await shown(), [false, false, true]));
+    renderer.update_markers(id, rowOfSpheres({ scales: new Float32Array([1, 0, 1]) }));
+    check(same(await shown(), [true, false, true]));
+    // Arrays of numbers work too, and every shape
+    for (const shape of ["cube", "cone", "arrow", "sphere"]) {
+        renderer.update_markers(id, {
+            shape,
+            positions: [[-2, 0, 0], [0, 0, 0], [2, 0, 0]],
+            scales: [1, 1, 1],
+            colors: [[1, 1, 1]],
+            orientations: [[0, 0, 0, 1], [0, 1, 0, 0], [0, 0, 0, 2]],
+        });
+        check(same(await shown(), [true, true, true]), shape);
+    }
+    renderer.update_markers(id, rowOfSpheres({
+        positions: new Float32Array(0), colors: new Float32Array(0), orientations: null,
+    }));
+    check(same(await shown(), [false, false, false]));
+
+    renderer.update_markers(id, rowOfSpheres());
+    check(same(renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1), [0]), "markers take no instance ids");
+    renderer.set_asset_visibility(0, false);
+    renderer.remove_markers(id);
+    check(same(await shown(), [false, false, false]));
+    check(renderer.create_markers(rowOfSpheres()) === 1);
+}
+
+async function renderer_marker_arguments_are_checked() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const id = renderer.create_markers(rowOfSpheres());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const bad = async (fields, cls, message) => {
+        await throws(() => renderer.create_markers(rowOfSpheres(fields)), cls, message);
+        await throws(() => renderer.update_markers(id, rowOfSpheres(fields)), cls, message);
+    };
+    const floats = (values) => new Float32Array(values);
+
+    await bad({ positions: floats([0, 0]) }, RangeError, "description.positions holds 2 numbers, 3 per entry");
+    await bad({ colors: floats([1, 0]) }, RangeError, "description.colors holds 2 numbers, 3 per entry");
+    await bad({ orientations: floats([0, 0, 0, 1, 0]) }, RangeError,
+        "description.orientations holds 5 numbers, 4 per entry");
+    for (const scales of [[], [1, 1], [1, 1, 1, 1]]) {
+        await bad({ scales: floats(scales) }, RangeError, "one scale or one per marker (3)");
+    }
+    for (const colors of [[], [1, 0, 0, 0, 1, 0]]) {
+        await bad({ colors: floats(colors) }, RangeError, "one color or one per marker (3)");
+    }
+    await bad({ orientations: floats([0, 0, 0, 1]) }, RangeError, "one orientation per marker (3)");
+    for (const value of [NaN, Infinity, -Infinity]) {
+        await bad({ positions: floats([0, 0, 0, value, 0, 0, 0, 0, 0]) }, RangeError, "marker position 1");
+        await bad({ scales: floats([value]) }, RangeError, "marker scale 0");
+        await bad({ colors: floats([0, value, 0]) }, RangeError, "marker color 0");
+        await bad({ orientations: floats([0, 0, 0, 1, 0, 0, 0, 1, 0, 0, value, 1]) }, RangeError,
+            "marker orientation 2");
+    }
+    await bad({ scales: floats([-1]) }, RangeError, "marker scale 0");
+    await bad({ colors: floats([0, 1.5, 0]) }, RangeError, "between 0 and 1");
+    await bad({ orientations: new Float32Array(12) }, RangeError, "marker orientation 0");
+    const tooMany = 2 ** 20 + 1;
+    await bad({ positions: new Float32Array(3 * tooMany) }, RangeError, "at most 1048576");
+    await bad({ scales: new Float32Array(tooMany) }, RangeError, "at most 1048576");
+    await bad({ orientations: new Float32Array(4 * tooMany) }, RangeError, "at most 1048576");
+
+    await bad({ shape: "torus" }, RangeError, "description.shape");
+    for (const shape of [undefined, null, 0]) {
+        await bad({ shape }, TypeError, "description.shape");
+    }
+    for (const field of ["positions", "scales", "colors"]) {
+        for (const value of [undefined, null, 1, "1"]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await bad({ orientations: 1 }, TypeError, "description.orientations");
+    await throws(() => renderer.create_markers(null), TypeError, "description");
+    await throws(() => renderer.create_markers(), TypeError, "description");
+
+    for (const unknown of [id + 1, id + 100]) {
+        await throws(() => renderer.update_markers(unknown, rowOfSpheres()), RangeError, `markers ${unknown}`);
+        await throws(() => renderer.remove_markers(unknown), RangeError, `markers ${unknown}`);
+    }
+    for (const value of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_markers(value, rowOfSpheres()), RangeError, "id");
+        await throws(() => renderer.remove_markers(value), RangeError, "id");
+    }
+    for (const value of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_markers(value, rowOfSpheres()), TypeError, "id");
+        await throws(() => renderer.remove_markers(value), TypeError, "id");
+    }
+    // Nothing was changed, and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+    renderer.remove_markers(id);
+    await throws(() => renderer.remove_markers(id), RangeError, "markers 0");
+    await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
+    check(renderer.create_markers(rowOfSpheres()) === 1);
+    await throws(() => renderer.update_markers(id, rowOfSpheres()), RangeError, "markers 0");
+}
+
+/** A red square of 2 m around the origin, seen from the front by `new rr.OrbitCamera()`. */
+function billboard(fields = {}) {
+    return {
+        positions: new Float32Array([0, 0, 0]),
+        sizes: new Float32Array([2, 2]),
+        size_in_pixels: false,
+        colors: new Float32Array([1, 0, 0]),
+        depth_test: true,
+        ...fields,
+    };
+}
+
+async function renderer_draws_billboards() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([0, 0, 0], 5, 0, 0);
+    const at = async (x, y) => rgbAt(await renderNow(renderer, camera, w, h), x, y);
+
+    const id = renderer.create_billboards(billboard());
+    check(id === 0);
+    check(same(await at(32, 32), [255, 0, 0]));
+    check(same(await at(4, 32), [0, 0, 0]));
+
+    // A region of a texture, tinted by the color
+    const texture = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    const textured = (uv_rects) => billboard({ texture, colors: [[1, 1, 1]], uv_rects });
+    renderer.update_billboards(id, textured([[0.5, 0, 1, 1]]));
+    check(same(await at(24, 32), [0, 255, 0]) && same(await at(40, 32), [0, 255, 0]));
+    renderer.update_billboards(id, textured(new Float32Array([0, 0, 0.5, 1])));
+    check(same(await at(24, 32), [255, 0, 0]) && same(await at(40, 32), [255, 0, 0]));
+    // Without rects the whole texture, with null too
+    for (const uv_rects of [undefined, null, []]) {
+        renderer.update_billboards(id, textured(uv_rects));
+        const [left, right] = [await at(24, 32), await at(40, 32)];
+        check(left[0] > left[1] && right[1] > right[0], `${left} and ${right}`);
+    }
+    // White again without its texture
+    renderer.remove_texture(texture);
+    check(same(await at(32, 32), [255, 255, 255]));
+
+    // Sizes in pixels, opacity, and arrays of numbers
+    renderer.update_billboards(id, billboard({
+        positions: [[0, 0, 0]], sizes: [[8, 8]], size_in_pixels: true, colors: [[0, 1, 0]], opacity: 0.5,
+    }));
+    const half = await at(32, 32);
+    check(half[0] === 0 && Math.abs(half[1] - 188) <= 2, `${half}`);
+    check(same(await at(40, 32), [0, 0, 0]));
+
+    // Without a depth test it is over what is in front
+    renderer.create_markers(rowOfSpheres({ positions: new Float32Array([0, 0, 1]), colors: new Float32Array([0, 0, 1]) }));
+    renderer.update_billboards(id, billboard());
+    check((await at(32, 32))[0] === 0);
+    renderer.update_billboards(id, billboard({ depth_test: false }));
+    check(same(await at(32, 32), [255, 0, 0]));
+
+    renderer.remove_billboards(id);
+    check((await at(32, 32))[0] === 0);
+    check(renderer.create_billboards(billboard()) === 1);
+}
+
+async function billboard_arguments_are_checked() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = new rr.OrbitCamera([0, 0, 0], 5, 0, 0);
+    const id = renderer.create_billboards(billboard());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const bad = async (fields, cls, message) => {
+        await throws(() => renderer.create_billboards(billboard(fields)), cls, message);
+        await throws(() => renderer.update_billboards(id, billboard(fields)), cls, message);
+    };
+    const floats = (values) => new Float32Array(values);
+    const three = { positions: new Float32Array(9) };
+
+    await bad({ positions: floats([0, 0]) }, RangeError, "description.positions holds 2 numbers, 3 per entry");
+    await bad({ sizes: floats([1]) }, RangeError, "description.sizes holds 1 numbers, 2 per entry");
+    await bad({ uv_rects: floats([0, 0, 1]) }, RangeError, "description.uv_rects holds 3 numbers, 4 per entry");
+    await bad({ colors: floats([1, 0]) }, RangeError, "description.colors holds 2 numbers, 3 per entry");
+    for (const sizes of [[], [1, 1, 1, 1]]) {
+        await bad({ ...three, sizes: floats(sizes) }, RangeError, "one size or one per billboard (3)");
+    }
+    for (const colors of [[], [1, 0, 0, 0, 1, 0]]) {
+        await bad({ ...three, colors: floats(colors) }, RangeError, "one color or one per billboard (3)");
+    }
+    await bad({ ...three, uv_rects: new Float32Array(8) }, RangeError, "one or one per billboard (3)");
+    for (const value of [NaN, Infinity, -Infinity, 1e300]) {
+        await bad({ positions: [[0, value, 0]] }, RangeError, "billboard position 0");
+        await bad({ sizes: [[1, value]] }, RangeError, "billboard size 0");
+        await bad({ uv_rects: [[0, 0, value, 1]] }, RangeError, "billboard uv rect 0");
+        await bad({ colors: [[value, 0, 0]] }, RangeError, "billboard color 0");
+        await bad({ opacity: value }, RangeError, "opacity");
+    }
+    await bad({ sizes: floats([-1, 1]) }, RangeError, "billboard size 0");
+    await bad({ colors: floats([0, 1.5, 0]) }, RangeError, "between 0 and 1");
+    for (const opacity of [-0.1, 1.1]) {
+        await bad({ opacity }, RangeError, "opacity must be between 0 and 1");
+    }
+    const tooMany = 2 ** 16 + 1;
+    await bad({ positions: new Float32Array(3 * tooMany) }, RangeError, "at most 65536");
+    await bad({ positions: new Array(tooMany) }, RangeError, "at most 65536");
+    await bad({ sizes: new Float32Array(2 * tooMany) }, RangeError, "at most 65536");
+    await bad({ uv_rects: new Float32Array(4 * tooMany) }, RangeError, "at most 65536");
+    await bad({ colors: new Float32Array(3 * tooMany) }, RangeError, "at most 65536");
+
+    // Textures there are none of: never made, the white one, removed
+    const gone = renderer.upload_texture(1, 1, new Uint8Array(4));
+    renderer.remove_texture(gone);
+    for (const texture of [0, gone, gone + 1, 2 ** 40]) {
+        await bad({ texture }, RangeError, `texture ${texture} `);
+    }
+    for (const texture of [-1, 0.5, NaN]) {
+        await bad({ texture }, RangeError, "description.texture");
+    }
+    await bad({ texture: "1" }, TypeError, "description.texture");
+
+    for (const field of ["positions", "sizes", "colors"]) {
+        for (const value of [undefined, null, 1, "1"]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await bad({ uv_rects: 1 }, TypeError, "description.uv_rects");
+    for (const field of ["size_in_pixels", "depth_test"]) {
+        for (const value of [undefined, null, 0]) {
+            await bad({ [field]: value }, TypeError, `description.${field}`);
+        }
+    }
+    await throws(() => renderer.create_billboards(null), TypeError, "description");
+    await throws(() => renderer.create_billboards(), TypeError, "description");
+
+    for (const unknown of [id + 1, id + 100]) {
+        await throws(() => renderer.update_billboards(unknown, billboard()), RangeError, `billboards ${unknown}`);
+        await throws(() => renderer.remove_billboards(unknown), RangeError, `billboards ${unknown}`);
+    }
+    for (const value of [-1, 0.5, NaN, 2 ** 53]) {
+        await throws(() => renderer.update_billboards(value, billboard()), RangeError, "id");
+        await throws(() => renderer.remove_billboards(value), RangeError, "id");
+    }
+    for (const value of ["0", null, undefined, 0n]) {
+        await throws(() => renderer.update_billboards(value, billboard()), TypeError, "id");
+        await throws(() => renderer.remove_billboards(value), TypeError, "id");
+    }
+    // Nothing was changed, and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+
+    // As many as fit
+    renderer.update_billboards(id, billboard({ positions: new Float32Array(3 * (tooMany - 1)), sizes: [[0, 0]] }));
+    renderer.remove_billboards(id);
+    await throws(() => renderer.remove_billboards(id), RangeError, "billboards 0");
+    await throws(() => renderer.update_billboards(id, billboard()), RangeError, "billboards 0");
+    check(renderer.create_billboards(billboard()) === 1);
+    await throws(() => renderer.update_billboards(id, billboard()), RangeError, "billboards 0");
+}
+
+async function renderer_destroys_replaced_marker_buffers() {
+    const renderer = await makeRenderer(4, 4);
+    const many = (count) => rowOfSpheres({ positions: new Float32Array(3 * count), colors: new Float32Array([1, 1, 1]) });
+
+    await recordingDestroyedBuffers(async (taken) => {
+        const id = renderer.create_markers(many(100));
+        renderer.update_markers(id, many(100));
+        check(same(taken(), []), "the buffer is written again");
+        renderer.update_markers(id, many(1000));
+        check(same(taken(), ["Marker Instance Buffer"]), "growth");
+        renderer.update_markers(id, many(10));
+        check(same(taken(), ["Marker Instance Buffer"]), "shrinking");
+        renderer.update_markers(id, many(0));
+        check(same(taken(), ["Marker Instance Buffer"]), "emptied");
+        renderer.update_markers(id, many(10));
+        check(same(taken(), []));
+        renderer.remove_markers(id);
+        check(same(taken(), ["Marker Instance Buffer"]), "removal");
+    });
+}
+
+// ----------------------------------------------------------------- transparency
+
+/** 0.5 and 0.25 of a full channel in linear space, in 8 bit sRGB. */
+const [HALF, QUARTER] = [188, 137];
+
+const near3 = (actual, expected) => actual.every((value, k) => Math.abs(value - expected[k]) <= 3);
+
+async function renderer_opacity_blends() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    const shown = async (expected, what) => {
+        const rgb = rgbAt(await renderNow(renderer, camera, w, h), w / 2, h / 2);
+        check(near3(rgb, expected), `${what}: ${rgb}, expected ${expected}`);
+    };
+    const cube = (y, color, opacity) => ({
+        shape: "cube", positions: [[0, y, 0]], scales: [0.5], colors: [color], opacity,
+    });
+
+    // An asset near the camera, markers below it and a line over everything
+    const sheet = new rr.Mesh([new rr.Triangle([-9, 0, 9], [9, 0, 9], [0, 0, -9])]);
+    const [asset] = renderer.upload_asset(sheet, 1);
+    renderer.set_asset_transform(asset, new rr.Twist([0, 2, 0]));
+    renderer.set_asset_color(asset, [1, 0, 0]);
+    await shown([255, 0, 0], "opaque asset");
+    renderer.set_asset_opacity(asset, 0.5);
+    await shown([HALF, 0, 0], "asset");
+    const markers = renderer.create_markers(cube(0, [0, 0, 1], 0.5));
+    await shown([HALF, 0, QUARTER], "markers behind an asset");
+    renderer.update_markers(markers, cube(0, [0, 0, 1]));
+    await shown([HALF, 0, HALF], "opaque by default");
+    const line = acrossTheFrame({ depth_test: false, colors: [[0, 1, 0]], width_px: 8 });
+    const id = renderer.create_line_strip({ ...line, opacity: 0.5 });
+    await shown([QUARTER, HALF, QUARTER], "line over everything");
+    renderer.update_line_strip(id, line);
+    await shown([0, 255, 0], "opaque line");
+    renderer.update_line_strip(id, { ...line, opacity: 0 });
+    renderer.set_asset_opacity(asset, 0);
+    renderer.remove_markers(markers);
+    await shown([0, 0, 0], "opacity 0");
+}
+
+async function renderer_opacity_arguments_are_checked() {
+    const [w, h] = [32, 32];
+    const renderer = await makeRenderer(w, h);
+    addBlock(renderer, 1.0, 4, 4, 2);
+    const camera = new rr.OrbitCamera([6, 6, 3], 10);
+    const [asset] = renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 1);
+    const line = renderer.create_line_strip(acrossTheFrame());
+    const markers = renderer.create_markers(rowOfSpheres());
+    const before = [...await renderNow(renderer, camera, w, h)];
+    const calls = [
+        (opacity) => renderer.set_asset_opacity(asset, opacity),
+        (opacity) => renderer.set_geometry_layer_opacity(0, opacity),
+        (opacity) => renderer.create_line_strip(acrossTheFrame({ opacity })),
+        (opacity) => renderer.update_line_strip(line, acrossTheFrame({ opacity })),
+        (opacity) => renderer.create_markers(rowOfSpheres({ opacity })),
+        (opacity) => renderer.update_markers(markers, rowOfSpheres({ opacity })),
+    ];
+    for (const call of calls) {
+        for (const opacity of [-0.1, 1.1, NaN, Infinity, -Infinity, 1e300]) {
+            await throws(() => call(opacity), RangeError, "opacity must be between 0 and 1");
+        }
+        for (const opacity of ["0.5", null, true, {}]) {
+            await throws(() => call(opacity), TypeError, "opacity");
+        }
+    }
+    await throws(() => renderer.set_asset_opacity(asset), TypeError, "opacity");
+    await throws(() => renderer.set_geometry_layer_opacity(0), TypeError, "opacity");
+
+    for (const layer of [64, -1, 1.5, NaN]) {
+        await throws(() => renderer.set_geometry_layer_opacity(layer, 0.5), RangeError, "layer");
+    }
+    await throws(() => renderer.set_geometry_layer_opacity("0", 0.5), TypeError, "layer");
+    for (const id of [asset + 1, -1, 0.5]) {
+        await throws(() => renderer.set_asset_opacity(id, 0.5), RangeError, "instance");
+    }
+    await throws(() => renderer.set_asset_opacity("0", 0.5), TypeError, "instance_id");
+
+    // Nothing was changed and no id was taken
+    check(same([...await renderNow(renderer, camera, w, h)], before));
+    for (const call of calls) {
+        for (const opacity of [0, 0.5, 1]) {
+            call(opacity);
+        }
+    }
+    check(renderer.create_line_strip(acrossTheFrame()) === line + 4);
+    check(renderer.create_markers(rowOfSpheres()) === markers + 4);
+    renderer.remove_asset(asset);
+    await throws(() => renderer.set_asset_opacity(asset, 0.5), RangeError, `instance ${asset}`);
+}
+
+async function renderer_refuses_counts_no_buffer_holds() {
+    const renderer = await makeRenderer(32, 32);
+    const mesh = new rr.Mesh([FRONT_TRIANGLE]);
+    // Buffers of tens of GB of instances
+    for (const count of [2 ** 30, 2 ** 31, 2 ** 32 - 1]) {
+        await throws(() => renderer.upload_asset(mesh, count), RangeError, "do not fit");
+    }
+    // Nothing was taken and the module works on
+    check(same([...renderer.upload_asset(mesh, 2)], [0, 1]));
+}
+
+async function renderer_destroys_replaced_transparent_buffers() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const shown = async () => [...await renderNow(renderer, markersCamera(), w, h)];
+    // The first ones are in view, the others far away
+    const many = (count, fields) => {
+        const positions = new Float32Array(3 * count).fill(1000);
+        positions.set([-2, 0, 0, 0, 0, 0, 2, 0, 0]);
+        return rowOfSpheres({ positions, colors: new Float32Array([1, 1, 1]), opacity: 0.5, ...fields });
+    };
+
+    // All out of view
+    const billboards = (count) => ({
+        positions: new Float32Array(3 * count).fill(1000),
+        sizes: new Float32Array([1, 1]),
+        colors: new Float32Array([1, 1, 1]),
+        size_in_pixels: false,
+        depth_test: true,
+    });
+
+    await recordingDestroyedBuffers(async (taken, made) => {
+        const id = renderer.create_markers(many(3));
+        const labels = renderer.create_billboards(billboards(3));
+        const assets = renderer.upload_asset(new rr.Mesh([FRONT_TRIANGLE]), 3000);
+        for (const asset of assets) {
+            renderer.set_asset_transform(asset, new rr.Twist([1000, 0, 0]));
+        }
+        renderer.set_asset_opacity(assets[0], 0.5);
+        const few = await shown();
+        taken();
+        made();
+        check(same(await shown(), few));
+        check(same(taken(), []) && same(made(), []), "frames make no buffers");
+
+        renderer.update_markers(id, many(3000));
+        taken();
+        check(same(await shown(), few));
+        check(same(taken(), ["Transparent Marker Buffer"]), "more markers");
+        for (const asset of assets) {
+            renderer.set_asset_opacity(asset, 0.5);
+        }
+        check(same(await shown(), few));
+        check(same(taken(), ["Transparent Asset Buffer"]), "more instances");
+        renderer.update_billboards(labels, billboards(3000));
+        check(same(await shown(), few));
+        check(same(taken(), ["Billboard Buffer"]), "more billboards");
+    });
+}
+
+// -------------------------------------------------------------- textures
+
+const RED_TEXEL = [255, 0, 0, 255];
+const GREEN_TEXEL = [0, 255, 0, 255];
+const texels = (...colors) => new Uint8Array(colors.flat());
+const reddish = ([r, g, b]) => r > 200 && g < 90 && b === 0;
+const greenish = ([r, g, b]) => g > 200 && r < 90 && b === 0;
+const whitish = (rgb) => rgb.every((value) => value > 240);
+
+async function renderer_draws_textured_assets() {
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const camera = markersCamera();
+    // The pixels a quarter in from the left, the right, the top and the bottom
+    const sample = async () => {
+        const frame = await renderNow(renderer, camera, w, h);
+        const places = [[w / 4, h / 2], [3 * w / 4, h / 2], [w / 2, h / 4], [w / 2, 3 * h / 4]];
+        return places.map(([x, y]) => rgbAt(frame, x, y));
+    };
+    const shows = async (expected, what) => {
+        const colors = await sample();
+        check(expected.every((like, k) => !like || like(colors[k])), `${what}: ${fmt(colors)}`);
+    };
+    const [id] = renderer.upload_asset(rr.Mesh.quad(6, 6), 1);
+
+    // Columns from the left, which is -X
+    const across = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    check(across === 1);
+    renderer.set_asset_texture(id, across);
+    await shows([reddish, greenish], "columns");
+
+    // Rows from the top, which is -Z. The data of an ImageData is clamped
+    const down = renderer.upload_texture(1, 2, new Uint8ClampedArray([...RED_TEXEL, ...GREEN_TEXEL]));
+    check(down === 2);
+    renderer.set_asset_texture(id, down);
+    await shows([null, null, reddish, greenish], "rows");
+
+    renderer.set_asset_color(id, [0, 1, 0]);
+    await shows([null, null, (rgb) => rgb[0] === 0 && rgb[1] < 90, greenish], "with a color");
+    renderer.set_asset_color(id, [1, 1, 1]);
+
+    renderer.update_texture(down, new Uint8ClampedArray([...GREEN_TEXEL, ...RED_TEXEL]));
+    await shows([null, null, greenish, reddish], "updated");
+    renderer.update_texture(down, texels(RED_TEXEL, RED_TEXEL));
+    await shows([reddish, reddish, reddish, reddish], "updated again");
+
+    renderer.set_asset_texture(id, null);
+    await shows([whitish, whitish, whitish, whitish], "taken off");
+
+    renderer.set_asset_texture(id, down);
+    const destroyed = [];
+    const { destroy } = GPUTexture.prototype;
+    GPUTexture.prototype.destroy = function () {
+        destroyed.push(this.label);
+        destroy.call(this);
+    };
+    try {
+        await shows([reddish, reddish, reddish, reddish], "put back");
+        check(same(destroyed, []), "nothing replaced");
+        renderer.remove_texture(down);
+        check(same(destroyed, ["Asset Texture"]), `destroyed ${fmt(destroyed)}`);
+    } finally {
+        GPUTexture.prototype.destroy = destroy;
+    }
+    await shows([whitish, whitish, whitish, whitish], "removed");
+    // The other one is still there
+    renderer.set_asset_texture(id, across);
+    await shows([reddish, greenish], "the other one");
+}
+
+async function renderer_texture_checks_arguments() {
+    const renderer = await makeRenderer(8, 8);
+    const red = texels(RED_TEXEL);
+    const [instance] = renderer.upload_asset(rr.Mesh.quad(1, 1), 1);
+
+    for (const [width, height] of [[0, 1], [1, 0], [0, 0], [8193, 1], [1, 8193], [U32_MAX, U32_MAX]]) {
+        await throws(() => renderer.upload_texture(width, height, red), RangeError, "texture size");
+    }
+    for (const size of [-1, 1.5, NaN, 2 ** 32]) {
+        await throws(() => renderer.upload_texture(size, 1, red), RangeError, "width");
+        await throws(() => renderer.upload_texture(1, size, red), RangeError, "height");
+    }
+    await throws(() => renderer.upload_texture("1", 1, red), TypeError, "width");
+    await throws(() => renderer.upload_texture(1, undefined, red), TypeError, "height");
+    for (const length of [0, 3, 5, 8]) {
+        await throws(() => renderer.upload_texture(1, 1, new Uint8Array(length)), RangeError, "needs 4 bytes");
+    }
+    for (const rgba of [[255, 0, 0, 255], new Float32Array(4), new ArrayBuffer(4), null, undefined]) {
+        await throws(() => renderer.upload_texture(1, 1, rgba), TypeError, "rgba");
+    }
+    const detached = texels(RED_TEXEL);
+    structuredClone(detached.buffer, { transfer: [detached.buffer] });
+    await throws(() => renderer.upload_texture(1, 1, detached), RangeError, "got 0");
+
+    // The largest side the device takes, and the failed uploads took no ids
+    const wide = renderer.upload_texture(8192, 1, new Uint8Array(4 * 8192));
+    check(wide === 1);
+    const texture = renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL));
+    check(texture === 2);
+
+    await throws(() => renderer.update_texture(texture, red), RangeError, "needs 8 bytes");
+    await throws(() => renderer.update_texture(texture, new Uint8Array(12)), RangeError, "needs 8 bytes");
+    await throws(() => renderer.update_texture(texture, null), TypeError, "rgba");
+
+    renderer.set_asset_texture(instance, texture);
+    renderer.remove_texture(texture);
+    // Neither removed ids nor ids no upload returned, 0 among them
+    for (const id of [texture, 0, 3, 2 ** 40]) {
+        const gone = `texture ${id} `;
+        await throws(() => renderer.set_asset_texture(instance, id), RangeError, gone);
+        await throws(() => renderer.update_texture(id, red), RangeError, gone);
+        await throws(() => renderer.remove_texture(id), RangeError, gone);
+    }
+    for (const id of [-1, 0.5, NaN]) {
+        await throws(() => renderer.set_asset_texture(instance, id), RangeError, "texture_id");
+        await throws(() => renderer.update_texture(id, red), RangeError, "texture_id");
+        await throws(() => renderer.remove_texture(id), RangeError, "texture_id");
+    }
+    for (const id of ["1", undefined]) {
+        await throws(() => renderer.set_asset_texture(instance, id), TypeError, "texture_id");
+        await throws(() => renderer.remove_texture(id), TypeError, "texture_id");
+    }
+    await throws(() => renderer.set_asset_texture(instance + 1, null), RangeError, "instance 1");
+    await throws(() => renderer.set_asset_texture(instance + 1, wide), RangeError, "instance 1");
+    renderer.remove_asset(instance);
+    await throws(() => renderer.set_asset_texture(instance, wide), RangeError, "instance 0");
+
+    // Ids are not reused
+    check(renderer.upload_texture(1, 1, red) === 3);
+    renderer.remove_texture(wide);
+}
+
+async function mesh_uvs_are_checked() {
+    const triangles = [FRONT_TRIANGLE, FRONT_TRIANGLE];
+    // With none, the renderer projects the texture
+    for (const uvs of [undefined, null, new Float32Array(12), new Float32Array(12).fill(-3)]) {
+        new rr.Mesh(triangles, uvs);
+    }
+    new rr.Mesh([], new Float32Array(0));
+    for (const length of [0, 6, 11, 13, 18]) {
+        await throws(() => new rr.Mesh(triangles, new Float32Array(length)), RangeError, "6 per triangle");
+    }
+    for (const value of [NaN, Infinity, -Infinity]) {
+        const uvs = new Float32Array(12);
+        uvs[7] = value;
+        await throws(() => new rr.Mesh(triangles, uvs), RangeError, "uvs[7]");
+    }
+    for (const uvs of [Array(12).fill(0), new Float64Array(12), new Uint8Array(12), 0, "uv"]) {
+        await throws(() => new rr.Mesh(triangles, uvs), TypeError, "uvs");
+    }
+
+    // A rectangle in the XZ plane around the origin, facing +Y
+    const quad = rr.Mesh.quad(2, 4);
+    const faces = quad.triangles;
+    check(faces.length === 2);
+    const corners = faces.flatMap(({ v0, v1, v2 }) => [v0, v1, v2]);
+    check(corners.every(([x, y, z]) => Math.abs(x) === 1 && y === 0 && Math.abs(z) === 2), fmt(corners));
+    for (const { v0, v1, v2 } of faces) {
+        const [a, b] = [v1, v2].map((v) => v.map((value, axis) => value - v0[axis]));
+        check(a[2] * b[0] - a[0] * b[2] > 0, "faces down");
+    }
+    for (const size of [0, -1, NaN, Infinity, 1e39, 1e-46]) {
+        await throws(() => rr.Mesh.quad(size, 1), RangeError, "width");
+        await throws(() => rr.Mesh.quad(1, size), RangeError, "height");
+    }
+    await throws(() => rr.Mesh.quad("1", 1), TypeError, "width");
+    await throws(() => rr.Mesh.quad(1), TypeError, "height");
+
+    // The UVs given are used, until the triangles are replaced
+    const [w, h] = [64, 64];
+    const renderer = await makeRenderer(w, h);
+    const green = new Float32Array(12);
+    for (let k = 0; k < green.length; k += 2) {
+        green.set([0.75, 0.5], k);
+    }
+    const square = rr.Mesh.quad(6, 6).triangles;
+    const mesh = new rr.Mesh(square, green);
+    const [id] = renderer.upload_asset(mesh, 1);
+    renderer.set_asset_texture(id, renderer.upload_texture(2, 1, texels(RED_TEXEL, GREEN_TEXEL)));
+    const leftPixel = async () => rgbAt(await renderNow(renderer, markersCamera(), w, h), w / 4, h / 2);
+    check(greenish(await leftPixel()), "the UVs given");
+    mesh.triangles = square;
+    renderer.update_asset(id, mesh);
+    check(reddish(await leftPixel()), "projected");
+}
+
 const TEST_CASES = [
     module_exports_its_classes,
     point_i_has_the_voxelizer_interface,
@@ -1455,10 +2634,18 @@ const TEST_CASES = [
     renderer_colors_assets,
     renderer_rejects_unknown_instances,
     renderer_upload_checks_arguments,
+    renderer_rejects_removed_instances,
+    renderer_update_asset_checks_arguments,
+    renderer_destroys_replaced_asset_buffers,
+    renderer_destroys_replaced_output_buffers,
+    renderer_destroys_replaced_textures,
+    renderer_destroys_replaced_geometry_buffers,
     renderer_resize_restarts_readback,
     renderer_is_busy_while_rendering,
     renderer_survives_a_detached_out,
     renderer_hides_the_environment,
+    renderer_layers_are_independent,
+    renderer_layer_arguments_are_checked,
     renderer_canvas_checks_arguments,
     urdf_description_reads_everything,
     urdf_data_is_plain,
@@ -1467,6 +2654,22 @@ const TEST_CASES = [
     renderer_draws_grids,
     renderer_grid_follows_frames,
     renderer_grid_checks_arguments,
+    renderer_destroys_replaced_grid_buffers,
+    renderer_draws_line_strips,
+    renderer_line_strip_checks_arguments,
+    renderer_destroys_replaced_line_buffers,
+    renderer_draws_markers,
+    renderer_marker_arguments_are_checked,
+    renderer_destroys_replaced_marker_buffers,
+    renderer_opacity_blends,
+    renderer_opacity_arguments_are_checked,
+    renderer_refuses_counts_no_buffer_holds,
+    renderer_destroys_replaced_transparent_buffers,
+    renderer_draws_textured_assets,
+    renderer_texture_checks_arguments,
+    mesh_uvs_are_checked,
+    renderer_draws_billboards,
+    billboard_arguments_are_checked,
 ];
 
 process.exit(await main(TEST_CASES));

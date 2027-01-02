@@ -292,14 +292,17 @@ impl PyWgpuRenderer {
     }
 
     /// `Renderer::update_geometry`: replaces the triangles of every chunk in
-    /// `delta`, which can not be used afterwards.
+    /// `delta`, which can not be used afterwards. `ValueError`, with nothing
+    /// changed and `delta` still usable, when the chunks would not fit into the
+    /// largest buffer of the GPU.
     fn update_geometry(
         &mut self,
         py: Python<'_>,
         mut delta: PyRefMut<'_, PyGeometryDelta>,
     ) -> PyResult<()> {
+        self.renderer.check_geometry(0, delta.chunks()?)?;
         let chunks = delta.take()?;
-        py.detach(|| self.renderer.update_geometry(chunks));
+        py.detach(|| self.renderer.update_geometry(chunks))?;
         Ok(())
     }
 

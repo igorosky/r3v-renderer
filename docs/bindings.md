@@ -24,8 +24,8 @@ snake_case names.
 | `robot::UrdfRobot` | `R3vUrdfRobot`, `r3v_urdf_robot_*` | `UrdfRobot` |
 | `mesh::Mesh` | `R3vMesh`, `r3v_mesh_*` | `Mesh` |
 
-Not available outside Rust: textures (`upload_texture`, `set_asset_texture`)
-and the frustum culling switch of the renderer.
+Not available outside Rust: the frustum culling switch of the renderer.
+Textures and billboards are in Rust and JavaScript, not in C, C++ and Python.
 
 Loading files:
 
@@ -33,7 +33,7 @@ Loading files:
 |---|---|---|
 | C, C++ | `r3v_stl_read_file` (STL), `r3v_mesh_from_triangles` | `r3v_urdf_read_file`, `r3v_urdf_read_str` |
 | Python | `Mesh.read_file` (STL or OBJ), `Mesh(triangles)` | `UrdfDescription.read_file`, `UrdfDescription.read_str` |
-| JS | `Mesh.read_stl_bytes`, `new Mesh(triangles)` | `UrdfDescription.read_str` |
+| JS | `Mesh.read_stl_bytes`, `new Mesh(triangles, uvs)`, `Mesh.quad` | `UrdfDescription.read_str` |
 
 Inputs are duck typed in Python and JS, so r3v-voxelizer's own `PointI` and
 `CompressedVoxelGroup` objects can be passed to the tesselator as they are.
@@ -100,6 +100,69 @@ Differences from the other languages:
 - While a render is pending, every other call on that renderer throws (and
   `render` rejects). Await each frame before the next call.
 - `get_output_geometry_delta()` returns `undefined` when nothing changed.
+- Geometry layers (see the [guide](guide.md#layers)) are JavaScript and Rust
+  only so far: `update_geometry_layer(layer, delta)`,
+  `clear_geometry_layer(layer)`, `set_geometry_layer_visible(layer, visible)`
+  and `set_geometry_layer_color(layer, [r, g, b] | null)`. A layer is an
+  integer from 0 to 63, anything else is a `RangeError` (a `TypeError` for a
+  non number), and so is a color component outside 0..1.
+- Opacity (see the [guide](guide.md#transparency)) is JavaScript and Rust only so
+  far: `set_asset_opacity(instance_id, opacity)`,
+  `set_geometry_layer_opacity(layer, opacity)` and `opacity` in the descriptions
+  of line strips, markers and billboards, where it is 1 when left out. A value outside 0..1
+  or NaN is a `RangeError` (nothing is changed), a non number a `TypeError`.
+- Removing and updating assets (see the
+  [guide](guide.md#removing-and-updating)) is JavaScript and Rust only so far:
+  `remove_asset(instance_id)` and `update_asset(instance_id, mesh)`. An id that
+  was removed or never returned by `upload_asset` is a `RangeError` (nothing is
+  changed), here and in `set_asset_transform`, `set_asset_visibility`,
+  `set_asset_color` and `set_asset_opacity`.
+- Textures (see the [guide](guide.md#textures)) are JavaScript and Rust only:
+  `upload_texture(width, height, rgba)` returns an id,
+  `set_asset_texture(instance_id, texture_id | null)`,
+  `update_texture(texture_id, rgba)` and `remove_texture(texture_id)`. `rgba` is
+  a `Uint8Array` or a `Uint8ClampedArray`. `new Mesh(triangles, uvs)` takes a
+  `Float32Array` of 6 texture coordinates per triangle and `Mesh.quad(width,
+  height)` makes a rectangle with the whole texture on it. A side of 0 or above
+  8192, another number of bytes or coordinates, a coordinate that is not finite
+  and an unknown or removed id are a `RangeError` (nothing is changed), an
+  argument of the wrong type a `TypeError`.
+- Meshes or instances that do not fit into the largest buffer of the GPU (see the
+  [guide](guide.md#removing-and-updating)) are refused and nothing is changed:
+  `upload_asset` in every binding and `update_asset` report them as they report
+  any invalid argument.
+- Line strips (see the [guide](guide.md#lines)) are JavaScript and Rust only so
+  far: `create_line_strip(description)` returns an id,
+  `update_line_strip(id, description)` and `remove_line_strip(id)`. The
+  description is `{ points, colors, width_px, depth_test, opacity }`, only
+  `opacity` may be left out. `points` and `colors` are a flat `Float32Array` (the fast path for
+  long paths) or an array of `[x, y, z]` arrays. A non finite coordinate, a
+  number of colors that is neither 1 nor the number of points, a color
+  component outside 0..1, a width outside 1 to 32, more than 2^20 points, a
+  `Float32Array` that is not a multiple of 3 long and an unknown or removed id
+  are a `RangeError` (nothing is changed), a field of the wrong type a
+  `TypeError`.
+- Markers (see the [guide](guide.md#markers)) are JavaScript and Rust only so
+  far: `create_markers(description)` returns an id,
+  `update_markers(id, description)` and `remove_markers(id)`. The description
+  is `{ shape, positions, scales, colors, orientations, opacity }`, where `shape`
+  is `"sphere"`, `"cube"`, `"cone"` or `"arrow"` and only `orientations` and
+  `opacity` may be left out. The others are flat `Float32Array`s (`3 * n`, `n` or 1, `3 * n` or
+  3, `4 * n` numbers) or arrays of numbers (`scales`) and of arrays. An unknown
+  shape, a length that does not fit, a value that is not finite or out of
+  range, more than 2^20 markers and an unknown or removed id are a `RangeError`
+  (nothing is changed), a field of the wrong type a `TypeError`.
+- Billboards (see the [guide](guide.md#billboards)) are JavaScript and Rust
+  only so far: `create_billboards(description)` returns an id,
+  `update_billboards(id, description)` and `remove_billboards(id)`. The
+  description is `{ texture, positions, sizes, size_in_pixels, uv_rects,
+  colors, opacity, depth_test }`, where `texture`, `uv_rects` and `opacity` may
+  be left out. `positions`, `sizes`, `uv_rects` and `colors` are flat
+  `Float32Array`s (`3 * n`, `2 * n` or 2, `4 * n` or 4, `3 * n` or 3 numbers)
+  or arrays of arrays. A length that does not fit, a value that is not finite or
+  out of range, more than 2^16 billboards, an unknown or removed texture and an
+  unknown or removed id are a `RangeError` (nothing is changed), a field of the
+  wrong type a `TypeError`.
 - Inputs are read by property name, so plain objects work
   (`{ x, y, z, i }` for a block). Vectors are arrays of numbers.
 - Data that only comes out (triangle chunks, URDF descriptions, robot

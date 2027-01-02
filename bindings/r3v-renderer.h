@@ -568,6 +568,8 @@ enum R3vStatus r3v_wgpu_renderer_configure(struct R3vWgpuRenderer *renderer,
 /**
  * `Renderer::update_geometry`: replaces the triangles of every chunk in
  * `delta`. Takes ownership of `delta`, which is freed on failure too.
+ * `R3V_INVALID_ARGUMENT`, with nothing changed, when the chunks would not fit
+ * into the largest buffer of the GPU.
  */
 enum R3vStatus r3v_wgpu_renderer_update_geometry(struct R3vWgpuRenderer *renderer,
                                                  struct R3vGeometryDelta *delta);

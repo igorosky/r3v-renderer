@@ -277,7 +277,7 @@ impl PyCpuTesselator {
 pub(super) struct PyGeometryDelta(Option<Vec<TriangleChunk>>);
 
 impl PyGeometryDelta {
-    fn chunks(&self) -> PyResult<&Vec<TriangleChunk>> {
+    pub(super) fn chunks(&self) -> PyResult<&Vec<TriangleChunk>> {
         self.0.as_ref().ok_or_else(|| {
             PyValueError::new_err("the delta was passed to WgpuRenderer.update_geometry")
         })

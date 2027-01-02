@@ -10,8 +10,14 @@ use crate::{
     },
     grid::{GridDescription, MAX_GRID_LINES, line_count},
     mesh::Mesh,
-    renderer::{TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration},
+    renderer::{NoRoom, TerrainColoring, WgpuAccelerated, WgpuAcceleratedConfiguration},
     tesselator::{CpuTesselator, CpuTesselatorConfiguration, CpuTesselatorContext, SUBCHUNK_SIZE},
+};
+
+#[cfg(feature = "js")]
+use crate::{
+    billboards::BillboardsDescription, lines::LineDescription, markers::MarkersDescription,
+    renderer::MAX_GEOMETRY_LAYERS, textures, transparency::check_opacity,
 };
 
 /// Bytes per pixel of a rendered frame.
@@ -262,11 +268,10 @@ impl CheckedTesselator {
 
 /// `WgpuAccelerated`, which panics on a frame size the GPU cannot take, on
 /// rendering before it is configured, on a too small frame buffer, on
-/// unknown instances and grids and on grids it can not draw.
+/// unknown or removed instances and grids and on grids it can not draw.
 pub(crate) struct CheckedRenderer {
     renderer: WgpuAccelerated,
     configuration: Option<WgpuAcceleratedConfiguration>,
-    instance_count: u64,
 }
 
 impl CheckedRenderer {
@@ -297,7 +302,6 @@ impl CheckedRenderer {
         Ok(Self {
             renderer,
             configuration: None,
-            instance_count: 0,
         })
     }
 
@@ -342,8 +346,87 @@ impl CheckedRenderer {
         Ok(())
     }
 
-    pub(crate) fn update_geometry(&mut self, delta: Vec<TriangleChunk>) {
+    /// Checks that the chunks of `delta` fit into layer `layer`.
+    pub(crate) fn check_geometry(&self, layer: u32, delta: &[TriangleChunk]) -> Result<()> {
+        self.renderer
+            .check_geometry_room(layer, delta)
+            .map_err(|_| {
+                let triangles: usize = delta.iter().map(|chunk| chunk.triangles.len()).sum();
+                Error::invalid_argument(format!(
+                    "the geometry delta has {triangles} triangles, too many for the largest \
+                 buffer of the GPU next to the chunks there are"
+                ))
+            })
+    }
+
+    pub(crate) fn update_geometry(&mut self, delta: Vec<TriangleChunk>) -> Result<()> {
+        self.check_geometry(0, &delta)?;
         self.renderer.update_geometry(delta);
+        Ok(())
+    }
+
+    /// `layer` as a geometry layer number, which the renderer asserts on.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_layer(layer: u64) -> Result<u32> {
+        if layer < u64::from(MAX_GEOMETRY_LAYERS) {
+            Ok(layer as u32)
+        } else {
+            Err(Error::invalid_argument(format!(
+                "layer must be below {MAX_GEOMETRY_LAYERS}, got {layer}"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_geometry_layer(
+        &mut self,
+        layer: u64,
+        delta: Vec<TriangleChunk>,
+    ) -> Result<()> {
+        let layer = Self::check_layer(layer)?;
+        self.check_geometry(layer, &delta)?;
+        self.renderer.update_geometry_layer(layer, delta);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn clear_geometry_layer(&mut self, layer: u64) -> Result<()> {
+        self.renderer
+            .clear_geometry_layer(Self::check_layer(layer)?);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_visible(&mut self, layer: u64, visible: bool) -> Result<()> {
+        self.renderer
+            .set_geometry_layer_visible(Self::check_layer(layer)?, visible);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_color(
+        &mut self,
+        layer: u64,
+        color: Option<[f32; 3]>,
+    ) -> Result<()> {
+        let layer = Self::check_layer(layer)?;
+        if let Some(color) = color
+            && !color.iter().all(|channel| (0.0..=1.0).contains(channel))
+        {
+            return Err(Error::invalid_argument(format!(
+                "layer color components must be between 0 and 1, got {color:?}"
+            )));
+        }
+        self.renderer.set_geometry_layer_color(layer, color);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_geometry_layer_opacity(&mut self, layer: u64, opacity: f32) -> Result<()> {
+        let layer = Self::check_layer(layer)?;
+        check_opacity(opacity).map_err(Error::invalid_argument)?;
+        self.renderer.set_geometry_layer_opacity(layer, opacity);
+        Ok(())
     }
 
     #[cfg(feature = "js")]
@@ -360,42 +443,70 @@ impl CheckedRenderer {
     /// is uploaded.
     pub(crate) fn check_upload(&self, mesh: &Mesh, instances: u64) -> Result<()> {
         // The renderer keeps vertex and instance offsets in u32
-        let fits = self
-            .instance_count
+        let count = self.renderer.asset_instance_count();
+        let fits = count
             .checked_add(instances)
             .is_some_and(|count| count <= u64::from(u32::MAX));
         if !fits {
             return Err(Error::invalid_argument(format!(
-                "{instances} more instances do not fit next to the {} uploaded",
-                self.instance_count
+                "{instances} more instances do not fit next to the {count} there are"
             )));
         }
-        if mesh.triangles.len() > (u32::MAX / 3) as usize {
+        self.check_mesh(mesh, None, instances)
+    }
+
+    /// Checks that `mesh`, in place of that of the asset of `replaced`, and
+    /// `instances` more instances fit, on the GPU too.
+    fn check_mesh(&self, mesh: &Mesh, replaced: Option<u64>, instances: u64) -> Result<()> {
+        let triangles = mesh.triangles.len();
+        if triangles > (u32::MAX / 3) as usize {
             return Err(Error::invalid_argument(format!(
-                "mesh has {} triangles, too many for one asset",
-                mesh.triangles.len()
+                "mesh has {triangles} triangles, too many for one asset"
             )));
         }
-        Ok(())
+        self.renderer
+            .check_asset_room(replaced, 3 * triangles as u64, instances)
+            .map_err(|full| match full {
+                NoRoom::Vertices => Error::invalid_argument(format!(
+                    "mesh has {triangles} triangles, too many for the largest buffer of the \
+                     GPU next to the meshes there are"
+                )),
+                NoRoom::Instances => Error::invalid_argument(format!(
+                    "{instances} more instances do not fit next to the {} there are",
+                    self.renderer.asset_instance_count()
+                )),
+            })
     }
 
     pub(crate) fn upload_asset(&mut self, mesh: Mesh, instances: u64) -> Result<Vec<u64>> {
         self.check_upload(&mesh, instances)?;
         // Checked to fit in u32
-        let ids = self.renderer.upload_asset(mesh, instances as usize);
-        self.instance_count += instances;
-        Ok(ids)
+        Ok(self.renderer.upload_asset(mesh, instances as usize))
     }
 
     fn check_instance(&self, instance_id: u64) -> Result<()> {
-        if instance_id < self.instance_count {
+        if self.renderer.has_asset_instance(instance_id) {
             Ok(())
         } else {
             Err(Error::out_of_range(format!(
-                "instance {instance_id} does not exist, {} were uploaded",
-                self.instance_count
+                "instance {instance_id} does not exist or was removed"
             )))
         }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_asset(&mut self, instance_id: u64) -> Result<()> {
+        self.check_instance(instance_id)?;
+        self.renderer.remove_asset(instance_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_asset(&mut self, instance_id: u64, mesh: Mesh) -> Result<()> {
+        self.check_instance(instance_id)?;
+        self.check_mesh(&mesh, Some(instance_id), 0)?;
+        self.renderer.update_asset(instance_id, mesh);
+        Ok(())
     }
 
     pub(crate) fn set_asset_transform(
@@ -425,6 +536,78 @@ impl CheckedRenderer {
         Ok(())
     }
 
+    #[cfg(feature = "js")]
+    pub(crate) fn set_asset_opacity(&mut self, instance_id: u64, opacity: f32) -> Result<()> {
+        self.check_instance(instance_id)?;
+        check_opacity(opacity).map_err(Error::invalid_argument)?;
+        self.renderer.set_asset_opacity(instance_id, opacity);
+        Ok(())
+    }
+
+    /// Checks that a texture can have this size and that `len` bytes are its
+    /// pixels, which the renderer asserts on.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_texture(&self, width: u32, height: u32, len: usize) -> Result<()> {
+        textures::check_size(width, height, self.renderer.max_texture_side())
+            .and_then(|()| textures::check_data(width, height, len))
+            .map_err(Error::invalid_argument)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn upload_texture(&mut self, width: u32, height: u32, rgba: &[u8]) -> Result<usize> {
+        self.check_texture(width, height, rgba.len())?;
+        Ok(self.renderer.upload_texture(width, height, rgba))
+    }
+
+    /// `texture_id` as the renderer takes it, and the size of that texture.
+    #[cfg(feature = "js")]
+    fn check_texture_id(&self, texture_id: u64) -> Result<(usize, (u32, u32))> {
+        usize::try_from(texture_id)
+            .ok()
+            .and_then(|id| Some((id, self.renderer.texture_size(id)?)))
+            .ok_or_else(|| {
+                Error::out_of_range(format!(
+                    "texture {texture_id} does not exist or was removed"
+                ))
+            })
+    }
+
+    /// Checks that `len` bytes are new pixels for the texture `texture_id`.
+    #[cfg(feature = "js")]
+    pub(crate) fn check_texture_update(&self, texture_id: u64, len: usize) -> Result<usize> {
+        let (texture, (width, height)) = self.check_texture_id(texture_id)?;
+        textures::check_data(width, height, len).map_err(Error::invalid_argument)?;
+        Ok(texture)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_texture(&mut self, texture_id: u64, rgba: &[u8]) -> Result<()> {
+        let texture = self.check_texture_update(texture_id, rgba.len())?;
+        self.renderer.update_texture(texture, rgba);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_texture(&mut self, texture_id: u64) -> Result<()> {
+        let (texture, _) = self.check_texture_id(texture_id)?;
+        self.renderer.remove_texture(texture);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn set_asset_texture(
+        &mut self,
+        instance_id: u64,
+        texture_id: Option<u64>,
+    ) -> Result<()> {
+        self.check_instance(instance_id)?;
+        let texture = texture_id
+            .map(|id| self.check_texture_id(id).map(|(texture, _)| texture))
+            .transpose()?;
+        self.renderer.set_asset_texture(instance_id, texture);
+        Ok(())
+    }
+
     pub(crate) fn create_grid(&mut self, description: GridDescription) -> Result<u64> {
         check_grid(&description)?;
         Ok(self.renderer.create_grid(description))
@@ -450,6 +633,134 @@ impl CheckedRenderer {
     pub(crate) fn remove_grid(&mut self, grid_id: u64) -> Result<()> {
         self.check_grid_id(grid_id)?;
         self.renderer.remove_grid(grid_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_line_strip(&mut self, description: LineDescription) -> Result<u64> {
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(self.renderer.create_line_strip(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_line_id(&self, line_id: u64) -> Result<()> {
+        if self.renderer.has_line_strip(line_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "line strip {line_id} does not exist or was removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_line_strip(
+        &mut self,
+        line_id: u64,
+        description: LineDescription,
+    ) -> Result<()> {
+        self.check_line_id(line_id)?;
+        description.validate().map_err(Error::invalid_argument)?;
+        self.renderer.update_line_strip(line_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_line_strip(&mut self, line_id: u64) -> Result<()> {
+        self.check_line_id(line_id)?;
+        self.renderer.remove_line_strip(line_id);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_markers(&mut self, description: MarkersDescription) -> Result<u64> {
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(self.renderer.create_markers(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_markers_id(&self, markers_id: u64) -> Result<()> {
+        if self.renderer.has_markers(markers_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "markers {markers_id} do not exist or were removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_markers(
+        &mut self,
+        markers_id: u64,
+        description: MarkersDescription,
+    ) -> Result<()> {
+        self.check_markers_id(markers_id)?;
+        description.validate().map_err(Error::invalid_argument)?;
+        self.renderer.update_markers(markers_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_markers(&mut self, markers_id: u64) -> Result<()> {
+        self.check_markers_id(markers_id)?;
+        self.renderer.remove_markers(markers_id);
+        Ok(())
+    }
+
+    /// `description` with the texture `texture_id`, which has to exist, once it
+    /// is found valid.
+    #[cfg(feature = "js")]
+    fn check_billboards(
+        &self,
+        mut description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<BillboardsDescription> {
+        description.texture = texture_id
+            .map(|id| self.check_texture_id(id).map(|(texture, _)| texture))
+            .transpose()?;
+        description.validate().map_err(Error::invalid_argument)?;
+        Ok(description)
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn create_billboards(
+        &mut self,
+        description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<u64> {
+        let description = self.check_billboards(description, texture_id)?;
+        Ok(self.renderer.create_billboards(description))
+    }
+
+    #[cfg(feature = "js")]
+    fn check_billboards_id(&self, billboards_id: u64) -> Result<()> {
+        if self.renderer.has_billboards(billboards_id) {
+            Ok(())
+        } else {
+            Err(Error::out_of_range(format!(
+                "billboards {billboards_id} do not exist or were removed"
+            )))
+        }
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn update_billboards(
+        &mut self,
+        billboards_id: u64,
+        description: BillboardsDescription,
+        texture_id: Option<u64>,
+    ) -> Result<()> {
+        self.check_billboards_id(billboards_id)?;
+        let description = self.check_billboards(description, texture_id)?;
+        self.renderer.update_billboards(billboards_id, description);
+        Ok(())
+    }
+
+    #[cfg(feature = "js")]
+    pub(crate) fn remove_billboards(&mut self, billboards_id: u64) -> Result<()> {
+        self.check_billboards_id(billboards_id)?;
+        self.renderer.remove_billboards(billboards_id);
         Ok(())
     }
 
@@ -521,5 +832,73 @@ impl CheckedRenderer {
         }
         self.frame_len()?;
         Ok(self.renderer.present(camera_state))
+    }
+}
+
+#[cfg(all(test, any(feature = "c", feature = "cpp", feature = "python")))]
+mod tests {
+    use super::*;
+    use crate::{geometry::RealTriangle, wgpu_utils::test_support::TestGpu};
+
+    /// Instance counts whose buffers no GPU can make are refused, not tried.
+    #[test]
+    fn instances_that_no_buffer_holds_are_refused() {
+        let _lock = TestGpu::new();
+        let mut renderer = CheckedRenderer::new().expect("no GPU");
+        let mesh = Mesh {
+            triangles: vec![RealTriangle {
+                v0: [0.0; 3],
+                v1: [1.0, 0.0, 0.0],
+                v2: [0.0, 1.0, 0.0],
+            }],
+            uvs: None,
+        };
+        let max = renderer.renderer.max_buffer_size();
+        // A buffer holds at most max / 28 of the 28 byte transforms
+        assert!(max / 28 < u64::from(u32::MAX), "nothing to try: {max}");
+        for instances in [max / 28 + 1, u64::from(u32::MAX)] {
+            let error = renderer
+                .check_upload(&mesh, instances)
+                .expect_err("accepted");
+            assert_eq!(error.kind, ErrorKind::InvalidArgument, "{}", error.message);
+        }
+        assert_eq!(renderer.upload_asset(mesh, 1).expect("fits"), [0]);
+    }
+
+    /// Voxel geometry that does not fit into the largest buffer is an error,
+    /// not the panic of the renderer.
+    #[test]
+    fn geometry_that_no_buffer_holds_is_refused() {
+        let _lock = TestGpu::new();
+        let mut renderer = CheckedRenderer::new().expect("no GPU");
+        renderer.renderer = WgpuAccelerated::with_max_buffer_size(32 << 20);
+        // Five of these chunks fit, six do not
+        let delta = |chunks: i32| -> Vec<TriangleChunk> {
+            (0..chunks)
+                .map(|i| TriangleChunk {
+                    index: crate::geometry::DiscretePoint {
+                        x: i * 16,
+                        y: 0,
+                        z: 0,
+                    },
+                    triangles: vec![
+                        RealTriangle {
+                            v0: [0.0; 3],
+                            v1: [1.0, 0.0, 0.0],
+                            v2: [0.0, 1.0, 0.0],
+                        };
+                        80_000
+                    ],
+                })
+                .collect()
+        };
+        let error = renderer.update_geometry(delta(6)).expect_err("accepted");
+        assert_eq!(error.kind, ErrorKind::InvalidArgument, "{}", error.message);
+        assert!(
+            error.message.contains("480000 triangles"),
+            "{}",
+            error.message
+        );
+        renderer.update_geometry(delta(5)).expect("fits");
     }
 }

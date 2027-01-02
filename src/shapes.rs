@@ -1,7 +1,7 @@
 //! Triangles of simple shapes.
 //!
 //! All shapes are centered on the origin, round ones have their axis along Z,
-//! as in URDF.
+//! as in URDF. Cones and arrows point to +Z.
 //!
 //! ```
 //! use r3v_renderer::shapes;
@@ -18,6 +18,10 @@ use crate::{geometry::RealTriangle, mesh::Mesh, urdf::UrdfGeometry};
 pub const ROUND_SEGMENTS: usize = 32;
 /// Rings of a sphere or of both ends of a capsule, from pole to pole
 pub const SPHERE_RINGS: usize = 16;
+/// Part of the length of an [`arrow`] that is its head
+pub const ARROW_HEAD_LENGTH_SHARE: f32 = 0.35;
+/// Radius of the shaft of an [`arrow`], as a part of the radius of its head
+pub const ARROW_SHAFT_RADIUS_SHARE: f32 = 0.4;
 
 /// Mesh of a URDF shape, `None` for [`UrdfGeometry::Mesh`], which has to be
 /// read from its file.
@@ -82,6 +86,27 @@ pub fn cylinder(radius: f32, length: f32) -> Vec<RealTriangle> {
     lathe(&[(0.0, top), (radius, top), (radius, -top), (0.0, -top)])
 }
 
+/// Closed cone of height `length` pointing to +Z, with a base of `radius`.
+pub fn cone(radius: f32, length: f32) -> Vec<RealTriangle> {
+    let top = length * 0.5;
+    lathe(&[(0.0, top), (radius, -top), (0.0, -top)])
+}
+
+/// Closed arrow of `length` pointing to +Z: a cone of `radius` on a thinner
+/// shaft, see [`ARROW_HEAD_LENGTH_SHARE`] and [`ARROW_SHAFT_RADIUS_SHARE`].
+pub fn arrow(radius: f32, length: f32) -> Vec<RealTriangle> {
+    let top = length * 0.5;
+    let neck = top - length * ARROW_HEAD_LENGTH_SHARE;
+    let shaft = radius * ARROW_SHAFT_RADIUS_SHARE;
+    lathe(&[
+        (0.0, top),
+        (radius, neck),
+        (shaft, neck),
+        (shaft, -top),
+        (0.0, -top),
+    ])
+}
+
 /// Cylinder of height `length` with a half sphere on each end, which `length`
 /// does not include. With `length` 0 it is a sphere.
 pub fn capsule(radius: f32, length: f32) -> Vec<RealTriangle> {
@@ -141,4 +166,84 @@ fn lathe(profile: &[(f32, f32)]) -> Vec<RealTriangle> {
         }
     }
     triangles
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    /// Every edge is shared by two triangles, which run along it in opposite
+    /// directions: the mesh is closed and faces one way. The volume it
+    /// encloses, which is positive when it faces outward.
+    #[track_caller]
+    fn closed_volume(triangles: &[RealTriangle]) -> f32 {
+        let mut edges = HashMap::new();
+        let mut volume = 0.0;
+        for triangle in triangles {
+            let corners = [triangle.v0, triangle.v1, triangle.v2];
+            let [a, b, c] = corners.map(|v| v.map(f32::to_bits));
+            for edge in [(a, b), (b, c), (c, a)] {
+                *edges.entry(edge).or_insert(0) += 1;
+            }
+            let [u, v, w] = corners;
+            volume += (u[0] * (v[1] * w[2] - v[2] * w[1])
+                + u[1] * (v[2] * w[0] - v[0] * w[2])
+                + u[2] * (v[0] * w[1] - v[1] * w[0]))
+                / 6.0;
+        }
+        for (&(a, b), &count) in &edges {
+            assert_eq!(count, 1, "edge {a:?} -> {b:?} is used {count} times");
+            assert!(edges.contains_key(&(b, a)), "edge {a:?} -> {b:?} is open");
+        }
+        volume
+    }
+
+    /// Least and greatest coordinate on each axis.
+    fn bounds(triangles: &[RealTriangle]) -> [[f32; 2]; 3] {
+        std::array::from_fn(|axis| {
+            triangles
+                .iter()
+                .flat_map(|t| [t.v0, t.v1, t.v2])
+                .fold([f32::MAX, f32::MIN], |[min, max], v| {
+                    [min.min(v[axis]), max.max(v[axis])]
+                })
+        })
+    }
+
+    #[test]
+    fn shapes_cone_and_arrow_are_closed_meshes() {
+        let (radius, length) = (0.5, 2.0);
+        // A round shape of 32 segments has a little less than the circle
+        let circle = std::f32::consts::PI * radius * radius;
+
+        let cone = cone(radius, length);
+        assert_eq!(bounds(&cone), [[-0.5, 0.5], [-0.5, 0.5], [-1.0, 1.0]]);
+        let volume = closed_volume(&cone);
+        let expected = circle * length / 3.0;
+        assert!(
+            (0.97 * expected..expected).contains(&volume),
+            "cone volume {volume}, not {expected}"
+        );
+        // The point is at +Z, the base at -Z
+        assert!(
+            cone.iter()
+                .flat_map(|t| [t.v0, t.v1, t.v2])
+                .filter(|v| v[2] == 1.0)
+                .all(|v| v[0] == 0.0 && v[1] == 0.0)
+        );
+
+        let arrow = arrow(radius, length);
+        assert_eq!(bounds(&arrow), [[-0.5, 0.5], [-0.5, 0.5], [-1.0, 1.0]]);
+        let volume = closed_volume(&arrow);
+        let head = circle * length * ARROW_HEAD_LENGTH_SHARE / 3.0;
+        let shaft =
+            circle * ARROW_SHAFT_RADIUS_SHARE.powi(2) * length * (1.0 - ARROW_HEAD_LENGTH_SHARE);
+        let expected = head + shaft;
+        assert!(
+            (0.97 * expected..expected).contains(&volume),
+            "arrow volume {volume}, not {expected}"
+        );
+    }
 }
