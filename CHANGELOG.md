@@ -23,6 +23,8 @@
 - `shapes::cone` and `shapes::arrow`
 - JavaScript bindings for all of the above, for textures and texture
   coordinates, and `Mesh.quad`
+- `WgpuRenderer.frame_done()` in the JavaScript bindings: resolves when the GPU
+  has finished the work submitted so far
 
 ### Fixed
 

@@ -822,6 +822,12 @@ impl CheckedRenderer {
         Ok(())
     }
 
+    /// `WgpuAccelerated::submitted_work_done`.
+    #[cfg(feature = "js")]
+    pub(crate) fn submitted_work_done(&self) -> impl Future<Output = ()> + use<> {
+        self.renderer.submitted_work_done()
+    }
+
     /// `WgpuAccelerated::present`: false when the frame was skipped.
     #[cfg(feature = "js")]
     pub(crate) fn present(&mut self, camera_state: &CameraState) -> Result<bool> {

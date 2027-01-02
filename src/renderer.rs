@@ -1761,6 +1761,21 @@ impl WgpuAccelerated {
         true
     }
 
+    /// A future that resolves once the GPU has finished all work submitted
+    /// before this call. It does not borrow the renderer.
+    #[cfg(feature = "js")]
+    pub(crate) fn submitted_work_done(&self) -> impl Future<Output = ()> + use<> {
+        let (done, wait) = futures_channel::oneshot::channel();
+        self.state.queue.on_submitted_work_done(move || {
+            // The future may be dropped by then
+            let _ = done.send(());
+        });
+        async move {
+            // The sender is dropped without a message only with the device
+            let _ = wait.await;
+        }
+    }
+
     /// `Renderer::render` for callers that can not block: waiting for the
     /// previous frame to be read back is awaited instead. The web has to
     /// render this way, blocking there never lets the read back finish.
