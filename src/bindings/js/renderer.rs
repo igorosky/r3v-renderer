@@ -1058,6 +1058,21 @@ impl JsWgpuRenderer {
         self.with(|renderer| Ok(renderer.present(&camera_state)?))
     }
 
+    /// Resolves once the GPU has finished all work submitted before the call,
+    /// such as the frames of `present` and `render`. A caller that presents
+    /// faster than the GPU draws can wait for it, so that frames do not queue
+    /// up and lag behind its input. The renderer stays usable meanwhile.
+    #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
+    pub fn frame_done(&self) -> Promise {
+        match self.with(|renderer| Ok(renderer.submitted_work_done())) {
+            Ok(done) => future_to_promise(async move {
+                done.await;
+                Ok(JsValue::UNDEFINED)
+            }),
+            Err(error) => Promise::reject(&error),
+        }
+    }
+
     /// `render` with RGBA pixels, as `ImageData` takes them: the channels are
     /// swapped before the frame is written to `out`.
     #[wasm_bindgen(unchecked_return_type = "Promise<void>")]
